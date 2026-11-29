@@ -555,12 +555,13 @@ fn worker_on_control_down<S: DaemonEventSender>(
     capture: &mut Option<crate::core::audio::AudioCapture>,
     capture_start: &mut Option<Instant>,
     duck: &crate::platform::macos::duck::AudioDuck<crate::platform::macos::duck::OsBackend>,
+    load_config: impl FnOnce() -> crate::core::config::Config,
 ) {
     let now = now_ms();
     match ptt.on_key_down(now) {
         PttEvent::Started => {
             // Menu-selected mic + duck toggle, re-read per hold.
-            let live = crate::core::config::load_config();
+            let live = load_config();
             duck.set_enabled(live.duck_audio);
             crate::core::cleanup::wake_ollama_if_idle(&live);
             crate::core::traits::wake_stt_if_idle(&live);
@@ -805,7 +806,14 @@ pub fn worker_main(
         match ctl {
             Control::Down => {
                 tracing::info!("[session={}] worker Control::Down", current_session());
-                worker_on_control_down(&proxy, &mut ptt, &mut capture, &mut capture_start, &duck);
+                worker_on_control_down(
+                    &proxy,
+                    &mut ptt,
+                    &mut capture,
+                    &mut capture_start,
+                    &duck,
+                    crate::core::config::load_config,
+                );
             }
             Control::Up => {
                 tracing::info!("[session={}] worker Control::Up", current_session());
@@ -1004,27 +1012,14 @@ mod tests {
     #[test]
     fn test_capture_started_not_emitted_on_capture_failure() {
         // CI runs without a real mic; still, make the failure deterministic
-        // by pointing the config at a known-missing device.
-        let home = std::env::temp_dir().join(format!(
-            "wiflow-test-home-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::env::set_var("HOME", &home);
-
-        let support_dir = crate::core::config::app_support_dir();
-        std::fs::create_dir_all(&support_dir).unwrap();
-        std::fs::write(
-            support_dir.join("config.json"),
-            r#"{"mic_name":"no-such-device-xyz"}"#,
-        )
-        .unwrap();
-
-        let cfg = crate::core::config::load_config();
-        assert_eq!(cfg.mic_name.as_deref(), Some("no-such-device-xyz"));
+        // by pointing the config at a known-missing device. The config is
+        // passed in (no HOME override), and "groq" skips the local Whisper
+        // warm-up, which would otherwise download the model.
+        let cfg = crate::core::config::Config {
+            mic_name: Some("no-such-device-xyz".into()),
+            stt_provider: "groq".into(),
+            ..Default::default()
+        };
 
         struct FakeSender {
             failed_msg: std::sync::Mutex<Option<String>>,
@@ -1059,7 +1054,14 @@ mod tests {
             false, // duck_audio is false in the test config; irrelevant for this test
             crate::platform::macos::duck::PAUSE_DELAY,
         );
-        worker_on_control_down(&sender, &mut ptt, &mut capture, &mut capture_start, &duck);
+        worker_on_control_down(
+            &sender,
+            &mut ptt,
+            &mut capture,
+            &mut capture_start,
+            &duck,
+            || cfg,
+        );
 
         let failed = sender.failed_msg.lock().unwrap().clone();
         let started = *sender.capture_started_seen.lock().unwrap();
