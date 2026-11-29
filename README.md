@@ -39,9 +39,10 @@ then select the broken code, hold the push-to-talk key with Shift and say
 "fix this". Wiflow replaces the selection with the fixed code; Cmd+Z
 undoes it. The clipboard is sent as the error only when it looks like one
 (for example it contains "error", "traceback" or a code such as `E0106`).
-AI cleanup must be on. Selections up to about 150 lines. Settings → "Code fixes use": "Cloud, then local" (default; Groq
+AI cleanup must be on. Selections up to about 150 lines. Settings →
+"Code fixes use": "Cloud, then local" (default; Groq
 `openai/gpt-oss-120b`, then Mistral `codestral-latest` when Groq has no
-key or is out of tokens, receive the code and the error) or "Local only"
+key or fails, receive the code and the error) or "Local only"
 (`qwen2.5-coder:7b` in Ollama; nothing leaves your Mac). Install the local
 model once with `ollama pull qwen2.5-coder:7b`.
 
@@ -82,8 +83,9 @@ checks it, and **Test API Keys** checks both again later; the result
 appears as a notification ("works", "not set" or "rejected"). The check
 uses no tokens. **Get Groq Key…** opens console.groq.com/keys; sign in,
 create a key and click Copy within 2 minutes, and Wiflow offers to save
-it, clears it from the clipboard and checks it. Create a Mistral key at console.mistral.ai and paste it with **Mistral API
-Key…**. Wiflow also reads `GROQ_API_KEY` and `MISTRAL_API_KEY`; nonempty
+it, clears it from the clipboard and checks it. Create a Mistral key at
+console.mistral.ai and paste it with **Mistral API Key…**. Wiflow also
+reads `GROQ_API_KEY` and `MISTRAL_API_KEY`; nonempty
 environment values override saved keys. Keep credentials outside the
 repository.
 
@@ -94,7 +96,11 @@ notification. Meanwhile dictation and
 voice-edit use the fallback chosen in Settings under "When an API key
 runs out of tokens": local Ollama (default) or the auto chain. Voice-edit's
 selected text follows the same routing, so with "Auto chain" a limited or
-rejected Groq key sends the selection to Mistral.
+rejected Groq key sends the selection to Mistral. That setting applies when
+a single provider is chosen. With Auto (the default), Groq then Mistral are
+used, so a saved Mistral key means dictation and voice-edit text can go to
+Mistral when Groq is limited or fails. Code fixes always try Groq, then
+Mistral, then local.
 
 | Data | Location |
 | --- | --- |

@@ -49,8 +49,9 @@ pub struct Config {
     #[serde(default = "default_limit_fallback")]
     pub cleanup_limit_fallback: String,
     /// Code fixes (voice-edit in a code editor): "groq" (default) = Groq
-    /// gpt-oss-120b, then local qwen2.5-coder; "ollama" = local only. Any
-    /// other value behaves as "groq". Dictation cleanup does not use it.
+    /// gpt-oss-120b, then Mistral Codestral, then local qwen2.5-coder;
+    /// "ollama" = local only. Any other value behaves as "groq". Dictation
+    /// cleanup does not use it.
     #[serde(default = "default_code_fix_provider")]
     pub code_fix_provider: String,
     /// Post-Processing Fallback: when the primary model fails on Groq, Groq

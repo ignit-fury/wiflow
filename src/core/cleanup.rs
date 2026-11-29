@@ -28,7 +28,7 @@ fn scaled_for(base: Duration, words: usize) -> Duration {
 const EDIT_BUDGET: Duration = Duration::from_secs(8);
 /// A whole code fix: enough for ~2,500 tokens from the local coder model.
 const CODE_BUDGET: Duration = Duration::from_secs(120);
-/// One Groq code request; past this the local model takes over.
+/// One cloud (Groq or Mistral) code request; past this the next provider takes over.
 const CODE_CLOUD_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CODE_GROQ_MODEL: &str = "openai/gpt-oss-120b";
 pub const CODE_OLLAMA_MODEL: &str = "qwen2.5-coder:7b";
@@ -522,7 +522,7 @@ fn retry_model<'a>(p: Provider, primary: &str, fallback: &'a str) -> Option<&'a 
 /// Explicit retry: after the primary model fails on a provider, retry the
 /// SAME provider with `cleanup_fallback_model` before moving down the chain.
 /// The fallback error stands when the fallback equals the primary.
-/// Ollama never retries with the fallback model (see `retry_model`).
+/// Only Groq retries with the fallback model (see `retry_model`).
 fn try_provider_with_retry(
     p: Provider,
     cfg: &crate::core::config::Config,
@@ -721,9 +721,9 @@ pub fn edit_chat(
     .map_err(|f| edit_error(&f))
 }
 
-/// One code fix: Groq gpt-oss-120b, then Mistral Codestral, then the local coder model (see
-/// `code_route`). Any Groq failure moves on to Ollama; a token limit starts
-/// the usual skip period.
+/// One code fix: Groq gpt-oss-120b, then Mistral Codestral, then the local
+/// coder model (see `code_route`). Any failure moves down the list; a token
+/// limit starts the usual skip period.
 pub fn code_chat(
     system: &str,
     user: &str,
@@ -797,6 +797,11 @@ fn key_verdict(name: &str, result: Option<Result<(), String>>) -> String {
         }
         Some(Err(e)) => format!("{name}: couldn't check ({})", truncate(&e)),
     }
+}
+
+/// Finish reasons meaning the reply was cut short (Mistral adds the last two).
+fn cut_off(reason: Option<&str>) -> bool {
+    matches!(reason, Some("length" | "model_length" | "error"))
 }
 
 /// True when `err` carries this HTTP status ("HTTP 429 …"). Matching the
@@ -941,7 +946,7 @@ fn chat_completion(
             other => format!("{other}"),
         })?;
     let v: serde_json::Value = resp.into_json().map_err(|e| format!("bad json: {e:?}"))?;
-    if v["choices"][0]["finish_reason"] == "length" {
+    if cut_off(v["choices"][0]["finish_reason"].as_str()) {
         return Err("cleanup output truncated".into());
     }
     v["choices"][0]["message"]["content"]
@@ -1535,6 +1540,34 @@ mod tests {
             issues,
             ["Groq tokens/rate limit exhausted — falling back to Ollama"]
         );
+    }
+
+    #[test]
+    fn walk_moves_from_a_limited_groq_to_mistral() {
+        let mut issues = Vec::new();
+        let mut limits = Vec::new();
+        let out = walk(
+            &[Groq, Mistral, Ollama],
+            false,
+            &mut issues,
+            |p| match p {
+                Groq => Err("HTTP 429 (retry after 30s)".into()),
+                _ => Ok("fixed".into()),
+            },
+            |p, d, next| limits.push((p, d, next)),
+        );
+        assert_eq!(out, Ok("fixed".to_string()));
+        assert_eq!(limits, [(Groq, Duration::from_secs(60), Mistral)]);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("falling back to Mistral"), "{issues:?}");
+    }
+
+    #[test]
+    fn cut_off_reasons_count_as_truncation() {
+        for r in ["length", "model_length", "error"] {
+            assert!(cut_off(Some(r)), "{r}");
+        }
+        assert!(!cut_off(Some("stop")) && !cut_off(None));
     }
 
     #[test]
@@ -2187,7 +2220,11 @@ mod tests {
                 &budget,
             );
             println!("{model} in {:?}: {reply:?}", t.elapsed());
-            assert!(reply.unwrap().contains("str(total)"));
+            let reply = reply.unwrap();
+            assert!(
+                reply.contains("str(total)") || reply.contains("{total}"),
+                "{reply}"
+            );
         }
     }
 
