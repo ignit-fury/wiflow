@@ -33,6 +33,17 @@ OpenRouter whenever a key exists, and then the selected text is sent to that
 cloud provider; otherwise Ollama), so AI cleanup must be on. Selections up to
 about 250 words. Not for terminals.
 
+**Fix code by voice:** in a code editor (VS Code, Cursor, Windsurf, Xcode,
+Zed, Sublime Text, Nova, BBEdit, JetBrains IDEs), copy the error first,
+then select the broken code, hold the push-to-talk key with Shift and say
+"fix this". Wiflow replaces the selection with the fixed code; Cmd+Z
+undoes it. The clipboard is sent as the error only when it looks like one
+(for example it contains "error", "traceback" or a code such as `E0106`).
+Selections up to about 150 lines. Settings → "Code fixes use": "Groq, then
+local" (default; Groq `openai/gpt-oss-120b` receives the code and the
+error) or "Local only" (`qwen2.5-coder:7b` in Ollama; nothing leaves your
+Mac). Install the local model once with `ollama pull qwen2.5-coder:7b`.
+
 **Live text:** while you hold the key, the recording pill shows the words
 heard so far. The pasted text still comes from the full pass when you
 release. Turn it off in Settings ("Show words in the pill while dictating").

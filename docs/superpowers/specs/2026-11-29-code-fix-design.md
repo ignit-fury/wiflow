@@ -1,7 +1,7 @@
 # Code fix by voice — design
 
 Date: 2026-11-29
-Status: approved, not built
+Status: implemented
 
 ## Goal
 
@@ -163,3 +163,14 @@ the full `cargo test`.
 - Reading errors from the editor itself (extensions, language servers).
 - Code mode outside the listed editors, and a separate shortcut.
 - Choosing other code models in Settings.
+
+## As built
+
+- `core/edit.rs` has a separate `run_code` instead of a `Mode` enum; the
+  daemon picks `run` or `run_code` from the front app's name.
+- The missing-model notice is the existing Ollama message: "model not
+  installed — run `ollama pull qwen2.5-coder:7b`".
+- Code fixes use Ollama `keep_alive` "5m" and skip the reload-on-timeout
+  warm-up, so `qwen2.5-coder:7b` is not pinned in memory.
+- Error texts name each provider as "<Provider> edit failed: …"
+  (`edit_error`, shared with voice-edit).
