@@ -695,7 +695,7 @@ impl SettingsWindow {
                 for (value, name) in [
                     ("auto", "Auto"),
                     ("groq", "Groq"),
-                    ("openrouter", "OpenRouter"),
+                    ("mistral", "Mistral"),
                     ("ollama", "Ollama"),
                 ] {
                     ui.radio_value(&mut vm.config.cleanup_provider, value.to_string(), name);
@@ -713,7 +713,7 @@ impl SettingsWindow {
             });
             ui.horizontal(|ui| {
                 ui.label("Code fixes use:");
-                for (value, name) in [("groq", "Groq, then local"), ("ollama", "Local only")] {
+                for (value, name) in [("groq", "Cloud, then local"), ("ollama", "Local only")] {
                     ui.radio_value(&mut vm.config.code_fix_provider, value.to_string(), name);
                 }
             });

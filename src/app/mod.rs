@@ -147,14 +147,14 @@ pub struct MenuIds {
     duck_toggle: MenuId,
     prov_auto: MenuId,
     prov_groq: MenuId,
-    prov_openrouter: MenuId,
+    prov_mistral: MenuId,
     prov_ollama: MenuId,
     stt_local: MenuId,
     stt_groq: MenuId,
     key_groq: MenuId,
-    key_openrouter: MenuId,
+    key_mistral: MenuId,
     key_groq_clear: MenuId,
-    key_or_clear: MenuId,
+    key_mistral_clear: MenuId,
     key_test: MenuId,
     key_groq_get: MenuId,
     ollama_models: Vec<(String, MenuId)>,
@@ -198,14 +198,14 @@ fn ids_for(devices: &[String], history: &[HistoryEntry], ollama_models: &[String
         duck_toggle: MenuId::new("wiflow:duck:toggle"),
         prov_auto: MenuId::new("wiflow:prov:auto"),
         prov_groq: MenuId::new("wiflow:prov:groq"),
-        prov_openrouter: MenuId::new("wiflow:prov:openrouter"),
+        prov_mistral: MenuId::new("wiflow:prov:mistral"),
         prov_ollama: MenuId::new("wiflow:prov:ollama"),
         stt_local: MenuId::new("wiflow:stt:local"),
         stt_groq: MenuId::new("wiflow:stt:groq"),
         key_groq: MenuId::new("wiflow:key:groq"),
-        key_openrouter: MenuId::new("wiflow:key:openrouter"),
+        key_mistral: MenuId::new("wiflow:key:mistral"),
         key_groq_clear: MenuId::new("wiflow:key:groq:clear"),
-        key_or_clear: MenuId::new("wiflow:key:or:clear"),
+        key_mistral_clear: MenuId::new("wiflow:key:mistral:clear"),
         key_test: MenuId::new("wiflow:key:test"),
         key_groq_get: MenuId::new("wiflow:key:groq:get"),
         ollama_models: ollama_models
@@ -326,7 +326,7 @@ pub fn build_menu(
     // LLM cleanup (literal dictation cleanup layer via Ollama, $0 local).
     let cleanup_toggle = CheckMenuItem::with_id(
         ids.cleanup_toggle.clone(),
-        "AI Cleanup (Groq→OpenRouter→Ollama)",
+        "AI Cleanup (Groq→Mistral→Ollama)",
         true,
         config.cleanup_enabled,
         None,
@@ -362,18 +362,18 @@ pub fn build_menu(
     let prov_menu = Submenu::new("Cleanup Provider", true);
     let prov_auto = CheckMenuItem::with_id(
         ids.prov_auto.clone(),
-        "Auto (Groq→OpenRouter→Ollama)",
+        "Auto (Groq→Mistral→Ollama)",
         true,
         cp == "auto",
         None,
     );
     let prov_groq =
         CheckMenuItem::with_id(ids.prov_groq.clone(), "Groq only", true, cp == "groq", None);
-    let prov_openrouter = CheckMenuItem::with_id(
-        ids.prov_openrouter.clone(),
-        "OpenRouter only",
+    let prov_mistral = CheckMenuItem::with_id(
+        ids.prov_mistral.clone(),
+        "Mistral only",
         true,
-        cp == "openrouter",
+        cp == "mistral",
         None,
     );
     let prov_ollama = CheckMenuItem::with_id(
@@ -384,7 +384,7 @@ pub fn build_menu(
         None,
     );
     prov_menu
-        .append_items(&[&prov_auto, &prov_groq, &prov_openrouter, &prov_ollama])
+        .append_items(&[&prov_auto, &prov_groq, &prov_mistral, &prov_ollama])
         .expect("menu append");
 
     // Speech-to-text provider: local (on-device) by default — audio leaves
@@ -414,7 +414,7 @@ pub fn build_menu(
     // is the live Ollama inventory passed in by the caller.
     let ai_menu = Submenu::new("AI Keys && Models", true);
     let groq_set = crate::core::cleanup::groq_key().is_some();
-    let or_set = crate::core::cleanup::mistral_key().is_some();
+    let mistral_set = crate::core::cleanup::mistral_key().is_some();
     let key_groq = MenuItem::with_id(
         ids.key_groq.clone(),
         format!(
@@ -424,37 +424,37 @@ pub fn build_menu(
         true,
         None,
     );
-    let key_openrouter = MenuItem::with_id(
-        ids.key_openrouter.clone(),
+    let key_mistral = MenuItem::with_id(
+        ids.key_mistral.clone(),
         format!(
-            "OpenRouter API Key{}…",
-            if or_set { " ✓" } else { " (not set)" }
+            "Mistral API Key{}…",
+            if mistral_set { " ✓" } else { " (not set)" }
         ),
         true,
         None,
     );
     let key_groq_clear =
         MenuItem::with_id(ids.key_groq_clear.clone(), "Clear Groq Key", groq_set, None);
-    let key_or_clear = MenuItem::with_id(
-        ids.key_or_clear.clone(),
-        "Clear OpenRouter Key",
-        or_set,
+    let key_mistral_clear = MenuItem::with_id(
+        ids.key_mistral_clear.clone(),
+        "Clear Mistral Key",
+        mistral_set,
         None,
     );
     let key_groq_get = MenuItem::with_id(ids.key_groq_get.clone(), "Get Groq Key…", true, None);
     let key_test = MenuItem::with_id(
         ids.key_test.clone(),
         "Test API Keys",
-        groq_set || or_set,
+        groq_set || mistral_set,
         None,
     );
     ai_menu
         .append_items(&[
             &key_groq_get,
             &key_groq,
-            &key_openrouter,
+            &key_mistral,
             &key_groq_clear,
-            &key_or_clear,
+            &key_mistral_clear,
             &key_test,
         ])
         .expect("menu append");
@@ -999,7 +999,7 @@ impl DaemonApp {
             self.config.cleanup_provider = "auto".into();
             self.save();
             self.menu_dirty = true;
-            tracing::info!("cleanup provider: auto (Groq→OpenRouter→Ollama chain)");
+            tracing::info!("cleanup provider: auto (Groq→Mistral→Ollama chain)");
             return;
         }
         if *id == ids.prov_groq {
@@ -1009,11 +1009,11 @@ impl DaemonApp {
             tracing::info!("cleanup provider: groq (Ollama fallback on quota)");
             return;
         }
-        if *id == ids.prov_openrouter {
-            self.config.cleanup_provider = "openrouter".into();
+        if *id == ids.prov_mistral {
+            self.config.cleanup_provider = "mistral".into();
             self.save();
             self.menu_dirty = true;
-            tracing::info!("cleanup provider: openrouter (Ollama fallback on quota)");
+            tracing::info!("cleanup provider: mistral (Ollama fallback on quota)");
             return;
         }
         if *id == ids.prov_ollama {
@@ -1051,17 +1051,17 @@ impl DaemonApp {
             }
             return;
         }
-        if *id == ids.key_openrouter {
-            match crate::core::cleanup::prompt_for_key("Wiflow", "Paste your OpenRouter API key:") {
-                Some(v) => match crate::core::cleanup::save_key("openrouter_api_key", &v) {
+        if *id == ids.key_mistral {
+            match crate::core::cleanup::prompt_for_key("Wiflow", "Paste your Mistral API key:") {
+                Some(v) => match crate::core::cleanup::save_key("mistral_api_key", &v) {
                     Ok(()) => {
                         self.menu_dirty = true;
-                        tracing::info!("openrouter api key saved");
+                        tracing::info!("mistral api key saved");
                         self.test_api_keys();
                     }
-                    Err(e) => self.warn_note(format!("save openrouter key failed: {e}")),
+                    Err(e) => self.warn_note(format!("save mistral key failed: {e}")),
                 },
-                None => tracing::debug!("openrouter key dialog cancelled"),
+                None => tracing::debug!("mistral key dialog cancelled"),
             }
             return;
         }
@@ -1083,13 +1083,13 @@ impl DaemonApp {
             }
             return;
         }
-        if *id == ids.key_or_clear {
-            match crate::core::cleanup::clear_key("openrouter_api_key") {
+        if *id == ids.key_mistral_clear {
+            match crate::core::cleanup::clear_key("mistral_api_key") {
                 Ok(()) => {
                     self.menu_dirty = true;
-                    tracing::info!("openrouter api key cleared");
+                    tracing::info!("mistral api key cleared");
                 }
-                Err(e) => self.warn_note(format!("clear openrouter key failed: {e}")),
+                Err(e) => self.warn_note(format!("clear mistral key failed: {e}")),
             }
             return;
         }
@@ -1833,14 +1833,14 @@ mod tests {
             ids.duck_toggle,
             ids.prov_auto,
             ids.prov_groq,
-            ids.prov_openrouter,
+            ids.prov_mistral,
             ids.prov_ollama,
             ids.stt_local,
             ids.stt_groq,
             ids.key_groq,
-            ids.key_openrouter,
+            ids.key_mistral,
             ids.key_groq_clear,
-            ids.key_or_clear,
+            ids.key_mistral_clear,
             ids.key_test,
             ids.key_groq_get,
             ids.ollama_refresh,
