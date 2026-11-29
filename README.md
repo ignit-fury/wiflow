@@ -39,7 +39,7 @@ then select the broken code, hold the push-to-talk key with Shift and say
 "fix this". Wiflow replaces the selection with the fixed code; Cmd+Z
 undoes it. The clipboard is sent as the error only when it looks like one
 (for example it contains "error", "traceback" or a code such as `E0106`).
-Selections up to about 150 lines. Settings → "Code fixes use": "Groq, then
+AI cleanup must be on. Selections up to about 150 lines. Settings → "Code fixes use": "Groq, then
 local" (default; Groq `openai/gpt-oss-120b` receives the code and the
 error) or "Local only" (`qwen2.5-coder:7b` in Ollama; nothing leaves your
 Mac). Install the local model once with `ollama pull qwen2.5-coder:7b`.
@@ -69,7 +69,10 @@ Speech recognition defaults to local: audio stays on your Mac. Selecting
 Groq transcription sends audio to Groq. Cleanup and context are enabled by
 default; configured cloud cleanup providers receive transcript/context
 text. Disable those options in Settings for a fully local workflow, or
-choose local Ollama. Cloud providers require your own credentials.
+choose local Ollama. Code fixes have their own setting: for a fully local
+workflow also set Settings → "Code fixes use" to "Local only", because the
+default "Groq, then local" sends the selected code and the copied error to
+Groq when a Groq key is saved. Cloud providers require your own credentials.
 
 Add API keys from the menu bar under **AI Keys & Models**. Saving a key
 checks it, and **Test API Keys** checks both again later; the result

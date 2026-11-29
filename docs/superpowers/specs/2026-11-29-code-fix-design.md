@@ -174,3 +174,8 @@ the full `cargo test`.
   warm-up, so `qwen2.5-coder:7b` is not pinned in memory.
 - Error texts name each provider as "<Provider> edit failed: …"
   (`edit_error`, shared with voice-edit).
+- Editor names include executable names (`sublime_text`, `idea`,
+  `studio`), because System Events reports those.
+- The reply's first fenced block is used, wherever it appears.
+- The front app is re-checked before a code fix is pasted; if it changed,
+  the edit is not applied.

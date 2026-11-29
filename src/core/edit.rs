@@ -38,6 +38,10 @@ const CODE_EDITORS: &[&str] = &[
     "CLion",
     "Android Studio",
     "Fleet",
+    // Executable names, which is what System Events reports for these apps.
+    "sublime_text",
+    "idea",
+    "studio",
 ];
 
 /// Words that mark clipboard text as an error message (lowercase).
@@ -194,11 +198,29 @@ pub fn build_code_message(instruction: &str, error: Option<&str>, selection: &st
 /// Drop a ``` fence (and its language tag line) around the whole reply.
 fn strip_code_fence(raw: &str) -> &str {
     let t = raw.trim();
-    let Some(rest) = t.strip_prefix("```") else {
-        return t;
-    };
-    let body = rest.split_once('\n').map_or("", |(_, body)| body);
-    body.strip_suffix("```").unwrap_or(body)
+    let mut off = 0;
+    for line in t.split_inclusive('\n') {
+        if line.starts_with("```") {
+            let after = &t[off + line.len()..];
+            let open = line.trim_end();
+            // "```x = 1```": opened and closed on one line.
+            if open.len() > 6 && open.ends_with("```") && after.is_empty() {
+                return open[3..open.len() - 3].trim();
+            }
+            let mut end = after.len();
+            let mut at = 0;
+            for l in after.split_inclusive('\n') {
+                if l.starts_with("```") {
+                    end = at;
+                    break;
+                }
+                at += l.len();
+            }
+            return after[..end].trim();
+        }
+        off += line.len();
+    }
+    t
 }
 
 /// Give the fix the selection's first-line indentation and trailing newline,
@@ -206,8 +228,8 @@ fn strip_code_fence(raw: &str) -> &str {
 /// shortcut: only the first line is re-indented; if models start shifting
 /// whole blocks, re-indent every line by the difference.
 fn match_edges(selection: &str, code: &str) -> String {
-    let first = selection.trim_start_matches('\n');
-    let lead = &first[..first.len() - first.trim_start_matches([' ', '\t']).len()];
+    let lead =
+        &selection[..selection.len() - selection.trim_start_matches(['\n', '\r', ' ', '\t']).len()];
     let tail = if selection.ends_with('\n') { "\n" } else { "" };
     format!("{lead}{}{tail}", code.trim())
 }
@@ -358,6 +380,10 @@ mod tests {
             "IntelliJ IDEA",
             "Android Studio",
             "Sublime Text",
+            "sublime_text",
+            "pycharm",
+            "idea",
+            "studio",
         ] {
             assert!(is_code_editor(app), "{app}");
         }
@@ -411,6 +437,39 @@ mod tests {
             check_code_result(sel, "fn a() {\n    2\n}\n").unwrap(),
             "fn a() {\n    2\n}"
         );
+    }
+
+    #[test]
+    fn fence_is_taken_from_the_first_block_anywhere_in_the_reply() {
+        assert_eq!(
+            strip_code_fence("Here is the fix:\n```py\nx = 2\n```"),
+            "x = 2"
+        );
+        assert_eq!(
+            strip_code_fence("```py\nx = 2\n```\n\nThis converts it."),
+            "x = 2"
+        );
+        assert_eq!(strip_code_fence("```py\nx = 2"), "x = 2");
+        assert_eq!(strip_code_fence("```x = 1```"), "x = 1");
+        assert_eq!(strip_code_fence("  x = 1  "), "x = 1");
+    }
+
+    #[test]
+    fn match_edges_keeps_leading_newlines() {
+        assert_eq!(
+            check_code_result("\n    return x\n", "return y").unwrap(),
+            "\n    return y\n"
+        );
+    }
+
+    #[test]
+    fn code_length_limit_is_exact() {
+        let sel = "abc";
+        let limit = sel.len() * 3 + 400;
+        assert!(check_code_result(sel, &"y".repeat(limit)).is_ok());
+        assert!(check_code_result(sel, &"y".repeat(limit + 1))
+            .unwrap_err()
+            .contains("too long"));
     }
 
     #[test]

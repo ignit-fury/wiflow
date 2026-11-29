@@ -314,6 +314,7 @@ fn pipeline_on_worker(
             app: Some(std::thread::spawn(
                 crate::platform::macos::context::focused_app_name,
             )),
+            app_now: Some(crate::platform::macos::context::focused_app_name),
         }
     } else {
         EditInputs::default()
@@ -449,6 +450,8 @@ struct EditInputs {
     selection: Option<std::thread::JoinHandle<Option<String>>>,
     app: Option<std::thread::JoinHandle<Option<String>>>,
     clipboard: Option<String>,
+    /// Front app now; code fixes re-check it before pasting.
+    app_now: Option<fn() -> Option<String>>,
 }
 
 /// Voice-edit tail of the pipeline: spoken instruction + selection in, edited
@@ -478,10 +481,10 @@ fn finish_edit(
     }
     let t0 = Instant::now();
     let app = inputs.app.and_then(|h| h.join().ok().flatten());
-    let result = if app
+    let is_code = app
         .as_deref()
-        .is_some_and(crate::core::edit::is_code_editor)
-    {
+        .is_some_and(crate::core::edit::is_code_editor);
+    let result = if is_code {
         let error = inputs
             .clipboard
             .as_deref()
@@ -493,6 +496,13 @@ fn finish_edit(
             error.is_some()
         );
         crate::core::edit::run_code(instruction, selected.as_deref(), error.as_deref(), cfg)
+            .and_then(|code| match inputs.app_now {
+                // A code fix can take minutes; the user may have switched apps.
+                Some(now) if selection_moved(app.as_deref(), now()) => {
+                    Err("The selection changed, so the edit was not applied.".to_string())
+                }
+                _ => Ok(code),
+            })
     } else {
         crate::core::edit::run(instruction, selected.as_deref(), cfg)
     };
@@ -951,6 +961,7 @@ mod tests {
             selection: Some(std::thread::spawn(|| Some("x".repeat(7000)))),
             app: Some(std::thread::spawn(move || Some(app.to_string()))),
             clipboard: Some("error: boom".into()),
+            app_now: None,
         };
         finish_edit(inputs, "fix this", &cfg, 1, 0.0, &rec, || None);
         let ev = rec.0.lock().unwrap();
