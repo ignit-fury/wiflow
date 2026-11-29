@@ -11,6 +11,51 @@ const EDIT_SYSTEM_PROMPT: &str = include_str!("../edit_prompt.txt");
 /// rewrite, so longer selections are refused up front.
 pub const MAX_SELECTION_CHARS: usize = 1500;
 
+const CODE_SYSTEM_PROMPT: &str = include_str!("../code_fix_prompt.txt");
+
+/// About 150 lines of code.
+pub const MAX_CODE_CHARS: usize = 6000;
+
+/// Longest clipboard text sent as the error.
+pub const MAX_ERROR_CHARS: usize = 4000;
+
+/// Apps whose voice-edit holds are code fixes (System Events process names).
+const CODE_EDITORS: &[&str] = &[
+    "Code",
+    "Visual Studio Code",
+    "Cursor",
+    "Windsurf",
+    "Xcode",
+    "Zed",
+    "Sublime Text",
+    "Nova",
+    "BBEdit",
+    "IntelliJ IDEA",
+    "PyCharm",
+    "WebStorm",
+    "GoLand",
+    "RustRover",
+    "CLion",
+    "Android Studio",
+    "Fleet",
+];
+
+/// Words that mark clipboard text as an error message (lowercase).
+const ERROR_MARKERS: &[&str] = &[
+    "error",
+    "exception",
+    "traceback",
+    "panicked",
+    "failed",
+    "failure",
+    "warning",
+    "undefined",
+    "cannot",
+    "expected",
+    "not found",
+    "segmentation fault",
+];
+
 pub fn build_user_message(instruction: &str, selection: &str) -> String {
     format!(
         "INSTRUCTION: {}\n\nTEXT:\n{}",
@@ -21,6 +66,20 @@ pub fn build_user_message(instruction: &str, selection: &str) -> String {
 
 /// Checks before any model call. `Err` is the user-facing notice.
 pub fn check_request(cfg: &Config, selection: Option<&str>) -> Result<(), String> {
+    check_selection(cfg, selection, MAX_SELECTION_CHARS, "edit")
+}
+
+/// The same checks for a code fix, with the larger code limit.
+pub fn check_code_request(cfg: &Config, selection: Option<&str>) -> Result<(), String> {
+    check_selection(cfg, selection, MAX_CODE_CHARS, "fix")
+}
+
+fn check_selection(
+    cfg: &Config,
+    selection: Option<&str>,
+    max: usize,
+    verb: &str,
+) -> Result<(), String> {
     if !cfg.cleanup_enabled {
         return Err("Editing needs AI cleanup: turn it on in Settings.".into());
     }
@@ -28,9 +87,9 @@ pub fn check_request(cfg: &Config, selection: Option<&str>) -> Result<(), String
     if selection.is_empty() {
         return Err("Select text first, then hold the key with Shift.".into());
     }
-    if selection.chars().count() > MAX_SELECTION_CHARS {
+    if selection.chars().count() > max {
         return Err(format!(
-            "The selection is too long to edit (max {MAX_SELECTION_CHARS} characters)."
+            "The selection is too long to {verb} (max {max} characters)."
         ));
     }
     Ok(())
@@ -90,6 +149,101 @@ pub fn run(instruction: &str, selection: Option<&str>, cfg: &Config) -> Result<S
         cfg,
     )?;
     check_result(selection, &raw)
+}
+
+/// True when `app` (the front app's name) is a code editor: an exact match
+/// or the name followed by a space ("PyCharm CE", "Code - Insiders").
+pub fn is_code_editor(app: &str) -> bool {
+    let app = app.trim().to_lowercase();
+    CODE_EDITORS.iter().any(|e| {
+        let e = e.to_lowercase();
+        app == e || app.starts_with(&format!("{e} "))
+    })
+}
+
+/// The clipboard text to send as the error, or `None`. Only text that looks
+/// like an error is sent, so a stale clipboard (a password, a note) never
+/// leaves the Mac.
+pub fn error_from_clipboard(clip: &str, selection: &str) -> Option<String> {
+    let clip = clip.trim();
+    if clip.is_empty() || clip.chars().count() > MAX_ERROR_CHARS || clip == selection.trim() {
+        return None;
+    }
+    let lower = clip.to_lowercase();
+    let marked = ERROR_MARKERS.iter().any(|m| lower.contains(m)) || has_error_code(clip);
+    marked.then(|| clip.to_string())
+}
+
+/// A compiler code such as `E0106` or `TS2345`.
+fn has_error_code(s: &str) -> bool {
+    s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        w.strip_prefix("TS")
+            .or_else(|| w.strip_prefix('E'))
+            .is_some_and(|d| d.len() == 4 && d.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+pub fn build_code_message(instruction: &str, error: Option<&str>, selection: &str) -> String {
+    let error = error.map_or(String::new(), |e| format!("ERROR:\n{e}\n\n"));
+    format!(
+        "INSTRUCTION: {}\n\n{error}CODE:\n{selection}",
+        instruction.trim()
+    )
+}
+
+/// Drop a ``` fence (and its language tag line) around the whole reply.
+fn strip_code_fence(raw: &str) -> &str {
+    let t = raw.trim();
+    let Some(rest) = t.strip_prefix("```") else {
+        return t;
+    };
+    let body = rest.split_once('\n').map_or("", |(_, body)| body);
+    body.strip_suffix("```").unwrap_or(body)
+}
+
+/// Give the fix the selection's first-line indentation and trailing newline,
+/// so pasting it over the selection keeps the surrounding code aligned.
+/// shortcut: only the first line is re-indented; if models start shifting
+/// whole blocks, re-indent every line by the difference.
+fn match_edges(selection: &str, code: &str) -> String {
+    let first = selection.trim_start_matches('\n');
+    let lead = &first[..first.len() - first.trim_start_matches([' ', '\t']).len()];
+    let tail = if selection.ends_with('\n') { "\n" } else { "" };
+    format!("{lead}{}{tail}", code.trim())
+}
+
+/// Clean the model's code and refuse unusable replies. `Err` is the notice.
+pub fn check_code_result(selection: &str, raw: &str) -> Result<String, String> {
+    let code = strip_code_fence(raw);
+    if code.trim().is_empty() {
+        return Err("The fix came back empty.".into());
+    }
+    let code = match_edges(selection, code);
+    if code.len() > selection.len().saturating_mul(3) + 400 {
+        return Err("The fix came back far too long; your code was left alone.".into());
+    }
+    if code.trim() == selection.trim() {
+        return Err("No change was needed.".into());
+    }
+    Ok(code)
+}
+
+/// Selected code + spoken instruction (+ the copied error) in, fixed code
+/// out. `Err` is a notice; the caller leaves the code untouched.
+pub fn run_code(
+    instruction: &str,
+    selection: Option<&str>,
+    error: Option<&str>,
+    cfg: &Config,
+) -> Result<String, String> {
+    check_code_request(cfg, selection)?;
+    let selection = selection.unwrap_or_default();
+    let raw = crate::core::cleanup::code_chat(
+        CODE_SYSTEM_PROMPT,
+        &build_code_message(instruction, error, selection),
+        cfg,
+    )?;
+    check_code_result(selection, &raw)
 }
 
 #[cfg(test)]
@@ -188,5 +342,124 @@ mod tests {
         // No selection: must return the notice without touching a provider.
         let err = run("make it shorter", None, &cfg()).unwrap_err();
         assert!(err.contains("Select text first"));
+    }
+
+    #[test]
+    fn code_editors_are_recognised_by_app_name() {
+        for app in [
+            "Code",
+            "Visual Studio Code",
+            "Code - Insiders",
+            "cursor",
+            "Xcode",
+            "Zed",
+            "PyCharm",
+            "PyCharm CE",
+            "IntelliJ IDEA",
+            "Android Studio",
+            "Sublime Text",
+        ] {
+            assert!(is_code_editor(app), "{app}");
+        }
+        for app in ["Safari", "Notes", "Terminal", "iTerm2", "Codex", ""] {
+            assert!(!is_code_editor(app), "{app}");
+        }
+    }
+
+    #[test]
+    fn clipboard_counts_as_an_error_only_when_it_looks_like_one() {
+        let code = "raise ValueError('bad')";
+        let rust = "error[E0106]: missing lifetime specifier\n --> src/main.rs:1:36";
+        assert_eq!(error_from_clipboard(rust, code).as_deref(), Some(rust));
+        let py = "Traceback (most recent call last):\n  File \"a.py\", line 3\nTypeError: bad";
+        assert!(error_from_clipboard(py, code).is_some());
+        assert!(error_from_clipboard("src/a.ts(3,5): TS2345 Argument of type", code).is_some());
+        assert!(error_from_clipboard("  \n", code).is_none());
+        assert!(error_from_clipboard("hunter2!Xy9", code).is_none());
+        // The selection itself contains "Error" but is not an error message.
+        assert!(error_from_clipboard(code, code).is_none());
+        let long = format!("error: {}", "x".repeat(MAX_ERROR_CHARS));
+        assert!(error_from_clipboard(&long, code).is_none());
+    }
+
+    #[test]
+    fn code_requests_allow_150_lines_and_text_edits_keep_their_limit() {
+        let long = "a".repeat(MAX_CODE_CHARS);
+        assert!(check_code_request(&cfg(), Some(&long)).is_ok());
+        let longer = "a".repeat(MAX_CODE_CHARS + 1);
+        assert!(check_code_request(&cfg(), Some(&longer))
+            .unwrap_err()
+            .contains("too long to fix (max 6000 characters)"));
+        assert!(check_request(&cfg(), Some(&long))
+            .unwrap_err()
+            .contains("too long to edit"));
+        assert!(check_code_request(&cfg(), None)
+            .unwrap_err()
+            .contains("Select text first"));
+    }
+
+    #[test]
+    fn code_result_drops_fences_and_keeps_the_selection_edges() {
+        let sel = "    return 'Total: ' + total\n";
+        let raw = "```python\nreturn 'Total: ' + str(total)\n```";
+        assert_eq!(
+            check_code_result(sel, raw).unwrap(),
+            "    return 'Total: ' + str(total)\n"
+        );
+        let sel = "fn a() {\n    1\n}";
+        assert_eq!(
+            check_code_result(sel, "fn a() {\n    2\n}\n").unwrap(),
+            "fn a() {\n    2\n}"
+        );
+    }
+
+    #[test]
+    fn code_result_rejects_empty_runaway_and_unchanged() {
+        assert!(check_code_result("x = 1", "```\n```")
+            .unwrap_err()
+            .contains("empty"));
+        assert!(check_code_result("x = 1", &"y".repeat(500))
+            .unwrap_err()
+            .contains("too long"));
+        assert!(check_code_result("x = 1\n", "x = 1")
+            .unwrap_err()
+            .contains("No change"));
+    }
+
+    #[test]
+    fn code_message_carries_the_error_only_when_there_is_one() {
+        assert_eq!(
+            build_code_message(" fix this ", Some("TypeError: x"), "a + 1"),
+            "INSTRUCTION: fix this\n\nERROR:\nTypeError: x\n\nCODE:\na + 1"
+        );
+        assert_eq!(
+            build_code_message("fix this", None, "a + 1"),
+            "INSTRUCTION: fix this\n\nCODE:\na + 1"
+        );
+    }
+
+    #[test]
+    fn run_code_refuses_before_calling_any_model() {
+        let err = run_code("fix this", None, Some("error: x"), &cfg()).unwrap_err();
+        assert!(err.contains("Select text first"));
+    }
+
+    /// Sends a real bug to Groq (when the key works) and to local Ollama.
+    /// `cargo test live_code_fix -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_code_fix() {
+        let code = "def total_price(items):\n    total = 0\n    for item in items:\n        total += item['price'] * item['qty']\n    return 'Total: ' + total\n";
+        let error = "TypeError: can only concatenate str (not \"int\") to str";
+        for provider in ["groq", "ollama"] {
+            let cfg = Config {
+                code_fix_provider: provider.into(),
+                ..Config::default()
+            };
+            let t = std::time::Instant::now();
+            let fixed = run_code("fix this", Some(code), Some(error), &cfg).unwrap();
+            println!("{provider} in {:?}:\n{fixed}", t.elapsed());
+            assert!(fixed.contains("str(total)") || fixed.contains("f'") || fixed.contains("f\""));
+        }
     }
 }
