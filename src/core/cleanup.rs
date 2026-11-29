@@ -26,6 +26,12 @@ fn scaled_for(base: Duration, words: usize) -> Duration {
 
 /// Time limit for one voice-edit request (rewrites take longer than cleanup).
 const EDIT_BUDGET: Duration = Duration::from_secs(8);
+/// A whole code fix: enough for ~2,500 tokens from the local coder model.
+const CODE_BUDGET: Duration = Duration::from_secs(120);
+/// One Groq code request; past this the local model takes over.
+const CODE_CLOUD_TIMEOUT: Duration = Duration::from_secs(20);
+pub const CODE_GROQ_MODEL: &str = "openai/gpt-oss-120b";
+pub const CODE_OLLAMA_MODEL: &str = "qwen2.5-coder:7b";
 /// Context runs before the cleanup budget starts, so it gets its own short cap.
 const CONTEXT_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -45,6 +51,15 @@ struct CleanupBudget {
     ollama_stop: &'static [&'static str],
     /// Fixed Ollama output cap; `None` scales with the prompt (dictation).
     ollama_token_cap: Option<usize>,
+    /// Per-request cap for a cloud call (Groq, OpenRouter).
+    cloud_timeout: Duration,
+    /// Ollama context window (`num_ctx`).
+    ollama_num_ctx: usize,
+    /// Ollama `keep_alive`: `None` keeps the model resident (-1, cleanup);
+    /// code fixes pass "5m" so the 4.8 GB coder model is not pinned.
+    ollama_keep_alive: Option<&'static str>,
+    /// gpt-oss `reasoning_effort`.
+    reasoning_effort: &'static str,
 }
 
 const DICTATION_STOP: &[&str] = &["</transcript>", "</Input>", "<Input>", "\n\n\n", "Context:"];
@@ -57,6 +72,10 @@ impl CleanupBudget {
             ollama_timeout: scaled_for(OLLAMA_TIMEOUT, words),
             ollama_stop: DICTATION_STOP,
             ollama_token_cap: None,
+            cloud_timeout: Duration::MAX,
+            ollama_num_ctx: OLLAMA_NUM_CTX,
+            ollama_keep_alive: None,
+            reasoning_effort: "low",
         }
     }
     /// Edits rewrite a whole selection: far longer than tidying a sentence.
@@ -66,13 +85,30 @@ impl CleanupBudget {
             ollama_timeout: EDIT_BUDGET,
             ollama_stop: &[],
             ollama_token_cap: Some(400),
+            cloud_timeout: Duration::MAX,
+            ollama_num_ctx: OLLAMA_NUM_CTX,
+            ollama_keep_alive: None,
+            reasoning_effort: "low",
+        }
+    }
+    /// Code fixes rewrite up to ~150 lines, locally at ~22 tokens/s.
+    fn for_code() -> Self {
+        Self {
+            deadline: std::time::Instant::now() + CODE_BUDGET,
+            ollama_timeout: CODE_BUDGET,
+            ollama_stop: &[],
+            ollama_token_cap: Some(2500),
+            cloud_timeout: CODE_CLOUD_TIMEOUT,
+            ollama_num_ctx: 8192,
+            ollama_keep_alive: Some("5m"),
+            reasoning_effort: "medium",
         }
     }
     fn ollama_options(&self, prompt: &str) -> serde_json::Value {
         json!({
             "temperature": 0.0,
             "num_predict": self.ollama_token_cap.unwrap_or_else(|| ollama_token_cap(prompt)),
-            "num_ctx": OLLAMA_NUM_CTX,
+            "num_ctx": self.ollama_num_ctx,
             "stop": self.ollama_stop,
         })
     }
@@ -443,7 +479,7 @@ fn try_provider_model(
     system: Option<&str>,
     budget: &CleanupBudget,
 ) -> Result<String, String> {
-    let timeout = budget.remaining()?;
+    let timeout = budget.remaining()?.min(budget.cloud_timeout);
     match p {
         Provider::Groq => {
             let key = groq_key()
@@ -454,6 +490,7 @@ fn try_provider_model(
                 model,
                 transcript,
                 system,
+                budget.reasoning_effort,
                 timeout,
             )
         }
@@ -467,6 +504,7 @@ fn try_provider_model(
                 model,
                 transcript,
                 system,
+                budget.reasoning_effort,
                 timeout,
             )
         }
@@ -622,6 +660,20 @@ fn route_for(cfg: &crate::core::config::Config) -> (Vec<Provider>, bool) {
     )
 }
 
+/// Providers for a code fix: Groq first unless `provider` is "ollama" or
+/// Groq has no key or is skipped; Ollama always last.
+fn code_route(
+    provider: &str,
+    has_key: impl Fn(Provider) -> bool,
+    skipped: impl Fn(Provider) -> bool,
+) -> Vec<Provider> {
+    let groq = provider != "ollama" && has_key(Provider::Groq) && !skipped(Provider::Groq);
+    groq.then_some(Provider::Groq)
+        .into_iter()
+        .chain([Provider::Ollama])
+        .collect()
+}
+
 /// Run the full provider chain. Never fails: worst case the input is
 /// returned unchanged with issues recorded for the UI alert.
 pub fn clean_chain(transcript: &str, cfg: &crate::core::config::Config) -> CleanupOutcome {
@@ -663,6 +715,33 @@ pub fn edit_chat(
         strict,
         &mut Vec::new(),
         |p| try_provider_model(p, provider_model(p, cfg), user, Some(system), &budget),
+        start_skip,
+    )
+    .map_err(|f| edit_error(&f))
+}
+
+/// One code fix: Groq gpt-oss-120b, then the local coder model (see
+/// `code_route`). Any Groq failure moves on to Ollama; a token limit starts
+/// the usual skip period.
+pub fn code_chat(
+    system: &str,
+    user: &str,
+    cfg: &crate::core::config::Config,
+) -> Result<String, String> {
+    let budget = CleanupBudget::for_code();
+    let now = Instant::now();
+    let order = code_route(&cfg.code_fix_provider, has_key, |p| {
+        skips().is_skipped(p, now)
+    });
+    let model = |p| match p {
+        Provider::Ollama => CODE_OLLAMA_MODEL,
+        _ => CODE_GROQ_MODEL,
+    };
+    walk(
+        &order,
+        false,
+        &mut Vec::new(),
+        |p| try_provider_model(p, model(p), user, Some(system), &budget),
         start_skip,
     )
     .map_err(|f| edit_error(&f))
@@ -815,16 +894,13 @@ fn key_hint(err: &str) -> &'static str {
     }
 }
 
-/// OpenAI-compatible chat completion (Groq + OpenRouter share the shape).
-/// `system: None` uses the cleanup SYSTEM_PROMPT (existing behavior).
-fn chat_completion(
-    url: &str,
-    key: &str,
+/// Request body for an OpenAI-compatible chat completion.
+fn chat_body(
     model: &str,
     user_content: &str,
     system: Option<&str>,
-    timeout: Duration,
-) -> Result<String, String> {
+    reasoning_effort: &str,
+) -> serde_json::Value {
     let mut body = json!({
         "model": model,
         "messages": [
@@ -833,10 +909,25 @@ fn chat_completion(
         ],
         "temperature": 0.0,
     });
-    // gpt-oss reasons at "medium" by default; cleanup needs no deep thought.
+    // gpt-oss reasons at "medium" by default; cleanup asks for "low".
     if model.contains("gpt-oss") {
-        body["reasoning_effort"] = json!("low");
+        body["reasoning_effort"] = json!(reasoning_effort);
     }
+    body
+}
+
+/// OpenAI-compatible chat completion (Groq + OpenRouter share the shape).
+/// `system: None` uses the cleanup SYSTEM_PROMPT (existing behavior).
+fn chat_completion(
+    url: &str,
+    key: &str,
+    model: &str,
+    user_content: &str,
+    system: Option<&str>,
+    reasoning_effort: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let body = chat_body(model, user_content, system, reasoning_effort);
     let resp = http()
         .post(url)
         .timeout(timeout)
@@ -890,12 +981,15 @@ fn ollama_chat(
             // the moment the model reaches for XML or a new section.
             "options": budget.ollama_options(prompt),
             // Keep weights resident in unified memory (no reload latency).
-            "keep_alive": -1,
+            "keep_alive": budget.ollama_keep_alive.map_or(json!(-1), |k| json!(k)),
         }))
         .map_err(|e| {
             // A timeout almost always means the model was unloaded (3.4 s cold
             // vs 0.12 s warm, measured): reload it so the next call is fast.
-            warm_ollama_in_background(model);
+            // Not for code fixes: that would pin the coder model in memory.
+            if budget.ollama_keep_alive.is_none() {
+                warm_ollama_in_background(model);
+            }
             format!("generate failed: {e:?}")
         })?;
     mark_ollama_used();
@@ -1285,6 +1379,7 @@ fn synthesize_context_with_key(
         &cfg.context_model,
         &prompt,
         Some(CONTEXT_PROMPT),
+        "low",
         CONTEXT_TIMEOUT,
     ) {
         CACHE.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -1500,9 +1595,7 @@ mod tests {
         assert!(budget.remaining().unwrap() <= first);
         let expired = CleanupBudget {
             deadline: std::time::Instant::now() - Duration::from_millis(1),
-            ollama_timeout: OLLAMA_TIMEOUT,
-            ollama_stop: DICTATION_STOP,
-            ollama_token_cap: None,
+            ..CleanupBudget::new(0)
         };
         assert_eq!(
             expired.remaining().unwrap_err(),
@@ -2037,5 +2130,57 @@ mod tests {
         println!("{out:?}");
         assert!(out.issues.is_empty(), "Groq was called: {:?}", out.issues);
         assert!(!out.text.trim().is_empty());
+    }
+
+    #[test]
+    fn code_route_tries_groq_then_local() {
+        let yes = |_: Provider| true;
+        let no = |_: Provider| false;
+        assert_eq!(
+            code_route("groq", yes, no),
+            vec![Provider::Groq, Provider::Ollama]
+        );
+        assert_eq!(
+            code_route("", yes, no),
+            vec![Provider::Groq, Provider::Ollama]
+        );
+        assert_eq!(code_route("ollama", yes, no), vec![Provider::Ollama]);
+        assert_eq!(code_route("groq", no, no), vec![Provider::Ollama]);
+        assert_eq!(
+            code_route("groq", yes, |p: Provider| p == Provider::Groq),
+            vec![Provider::Ollama]
+        );
+    }
+
+    #[test]
+    fn code_budget_is_long_and_lets_the_coder_unload() {
+        let code = CleanupBudget::for_code();
+        assert!(code.remaining().unwrap() > Duration::from_secs(100));
+        assert_eq!(code.cloud_timeout, Duration::from_secs(20));
+        assert_eq!(code.ollama_keep_alive, Some("5m"));
+        assert_eq!(code.reasoning_effort, "medium");
+        let opts = code.ollama_options("x");
+        assert_eq!(opts["num_predict"], 2500);
+        assert_eq!(opts["num_ctx"], 8192);
+        assert_eq!(opts["stop"], json!([]));
+        // Cleanup and text edits keep their limits.
+        assert_eq!(
+            CleanupBudget::for_edit().ollama_options("x")["num_ctx"],
+            4096
+        );
+        assert_eq!(CleanupBudget::new(0).ollama_keep_alive, None);
+        assert_eq!(CleanupBudget::new(0).reasoning_effort, "low");
+    }
+
+    #[test]
+    fn gpt_oss_reasoning_effort_comes_from_the_caller() {
+        let body = chat_body("openai/gpt-oss-120b", "u", None, "medium");
+        assert_eq!(body["reasoning_effort"], "medium");
+        let body = chat_body("openai/gpt-oss-20b", "u", None, "low");
+        assert_eq!(body["reasoning_effort"], "low");
+        let body = chat_body("llama-3.3-70b", "u", Some("s"), "medium");
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["messages"][0]["content"], "s");
+        assert_eq!(body["temperature"], 0.0);
     }
 }
