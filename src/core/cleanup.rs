@@ -567,8 +567,8 @@ fn has_key(p: Provider) -> bool {
 }
 
 /// Providers to try, in order, for one cleanup or edit. `configured` is
-/// `cleanup_provider`, `fallback` is `cleanup_limit_fallback`. Skipped
-/// providers are left out; Ollama is never skipped and always last. The
+/// `cleanup_provider`, `fallback` is `cleanup_limit_fallback`. Skipped and
+/// keyless providers are left out; Ollama is never skipped and always last. The
 /// bool is true when the first entry is the explicitly chosen provider:
 /// its non-key, non-limit errors end the call (today's rule).
 fn route(
@@ -595,7 +595,8 @@ fn route(
     } else {
         vec![Provider::Ollama]
     };
-    if skipped(chosen) {
+    // A chosen provider without a saved key falls back like a skipped one.
+    if skipped(chosen) || !has_key(chosen) {
         (rest, false)
     } else {
         (std::iter::once(chosen).chain(rest).collect(), true)
@@ -1486,6 +1487,23 @@ mod tests {
         assert_eq!(
             route("groq", "auto", |p| p != Mistral, groq_limited),
             (vec![Ollama], false)
+        );
+    }
+
+    #[test]
+    fn route_explicit_provider_without_a_key_falls_back() {
+        let no_skips = |_: Provider| false;
+        assert_eq!(
+            route("mistral", "ollama", |p| p != Mistral, no_skips),
+            (vec![Ollama], false)
+        );
+        assert_eq!(
+            route("mistral", "auto", |p| p != Mistral, no_skips),
+            (vec![Groq, Ollama], false)
+        );
+        assert_eq!(
+            route("groq", "auto", |p| p != Groq, no_skips),
+            (vec![Mistral, Ollama], false)
         );
     }
 
