@@ -712,6 +712,12 @@ impl SettingsWindow {
                 }
             });
             ui.horizontal(|ui| {
+                ui.label("Code fixes use:");
+                for (value, name) in [("groq", "Groq, then local"), ("ollama", "Local only")] {
+                    ui.radio_value(&mut vm.config.code_fix_provider, value.to_string(), name);
+                }
+            });
+            ui.horizontal(|ui| {
                 ui.label("Ollama model:");
                 if ollama_models.is_empty() {
                     ui.text_edit_singleline(&mut vm.config.cleanup_model);

@@ -47,6 +47,11 @@ pub struct Config {
     /// then Ollama). Any other value behaves as "ollama".
     #[serde(default = "default_limit_fallback")]
     pub cleanup_limit_fallback: String,
+    /// Code fixes (voice-edit in a code editor): "groq" (default) = Groq
+    /// gpt-oss-120b, then local qwen2.5-coder; "ollama" = local only. Any
+    /// other value behaves as "groq". Dictation cleanup does not use it.
+    #[serde(default = "default_code_fix_provider")]
+    pub code_fix_provider: String,
     /// Post-Processing Fallback: when the primary model fails on a cloud
     /// provider (Groq, OpenRouter), the SAME provider is retried with this
     /// model before moving down the chain. Ollama never retries with it.
@@ -95,6 +100,9 @@ fn default_context_model() -> String {
 fn default_limit_fallback() -> String {
     "ollama".into()
 }
+fn default_code_fix_provider() -> String {
+    "groq".into()
+}
 fn default_stt_provider() -> String {
     "local".into()
 }
@@ -117,6 +125,7 @@ impl Default for Config {
             cleanup_openrouter_model: "meta-llama/llama-3.3-70b:free".into(),
             cleanup_provider: "auto".into(),
             cleanup_limit_fallback: "ollama".into(),
+            code_fix_provider: "groq".into(),
             cleanup_fallback_model: "qwen/qwen3.8-27b".into(),
             context_enabled: true,
             duck_audio: true,
@@ -336,6 +345,7 @@ mod tests {
             cleanup_openrouter_model: "meta-llama/llama-3.3-70b:free".into(),
             cleanup_provider: "auto".into(),
             cleanup_limit_fallback: "auto".into(),
+            code_fix_provider: "ollama".into(),
             cleanup_fallback_model: "qwen/qwen3.8-27b".into(),
             context_enabled: true,
             duck_audio: true,
@@ -390,6 +400,13 @@ mod tests {
         let cfg: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.cleanup_limit_fallback, "ollama");
         assert_eq!(Config::default().cleanup_limit_fallback, "ollama");
+    }
+
+    #[test]
+    fn old_config_sends_code_fixes_to_groq_first() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.code_fix_provider, "groq");
+        assert_eq!(Config::default().code_fix_provider, "groq");
     }
 
     #[test]
