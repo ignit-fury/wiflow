@@ -26,6 +26,13 @@ fn scaled_for(base: Duration, words: usize) -> Duration {
 
 /// Time limit for one voice-edit request (rewrites take longer than cleanup).
 const EDIT_BUDGET: Duration = Duration::from_secs(8);
+/// A whole code fix: enough for ~2,500 tokens from the local coder model.
+const CODE_BUDGET: Duration = Duration::from_secs(120);
+/// One cloud (Groq or Mistral) code request; past this the next provider takes over.
+const CODE_CLOUD_TIMEOUT: Duration = Duration::from_secs(20);
+pub const CODE_GROQ_MODEL: &str = "openai/gpt-oss-120b";
+pub const CODE_OLLAMA_MODEL: &str = "qwen2.5-coder:7b";
+pub const CODE_MISTRAL_MODEL: &str = "codestral-latest";
 /// Context runs before the cleanup budget starts, so it gets its own short cap.
 const CONTEXT_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -45,6 +52,15 @@ struct CleanupBudget {
     ollama_stop: &'static [&'static str],
     /// Fixed Ollama output cap; `None` scales with the prompt (dictation).
     ollama_token_cap: Option<usize>,
+    /// Per-request cap for a cloud call (Groq, Mistral).
+    cloud_timeout: Duration,
+    /// Ollama context window (`num_ctx`).
+    ollama_num_ctx: usize,
+    /// Ollama `keep_alive`: `None` keeps the model resident (-1, cleanup);
+    /// code fixes pass "5m" so the 4.8 GB coder model is not pinned.
+    ollama_keep_alive: Option<&'static str>,
+    /// gpt-oss `reasoning_effort`.
+    reasoning_effort: &'static str,
 }
 
 const DICTATION_STOP: &[&str] = &["</transcript>", "</Input>", "<Input>", "\n\n\n", "Context:"];
@@ -57,6 +73,10 @@ impl CleanupBudget {
             ollama_timeout: scaled_for(OLLAMA_TIMEOUT, words),
             ollama_stop: DICTATION_STOP,
             ollama_token_cap: None,
+            cloud_timeout: Duration::MAX,
+            ollama_num_ctx: OLLAMA_NUM_CTX,
+            ollama_keep_alive: None,
+            reasoning_effort: "low",
         }
     }
     /// Edits rewrite a whole selection: far longer than tidying a sentence.
@@ -66,13 +86,30 @@ impl CleanupBudget {
             ollama_timeout: EDIT_BUDGET,
             ollama_stop: &[],
             ollama_token_cap: Some(400),
+            cloud_timeout: Duration::MAX,
+            ollama_num_ctx: OLLAMA_NUM_CTX,
+            ollama_keep_alive: None,
+            reasoning_effort: "low",
+        }
+    }
+    /// Code fixes rewrite up to ~150 lines, locally at ~22 tokens/s.
+    fn for_code() -> Self {
+        Self {
+            deadline: std::time::Instant::now() + CODE_BUDGET,
+            ollama_timeout: CODE_BUDGET,
+            ollama_stop: &[],
+            ollama_token_cap: Some(2500),
+            cloud_timeout: CODE_CLOUD_TIMEOUT,
+            ollama_num_ctx: 8192,
+            ollama_keep_alive: Some("5m"),
+            reasoning_effort: "medium",
         }
     }
     fn ollama_options(&self, prompt: &str) -> serde_json::Value {
         json!({
             "temperature": 0.0,
             "num_predict": self.ollama_token_cap.unwrap_or_else(|| ollama_token_cap(prompt)),
-            "num_ctx": OLLAMA_NUM_CTX,
+            "num_ctx": self.ollama_num_ctx,
             "stop": self.ollama_stop,
         })
     }
@@ -235,10 +272,10 @@ fn warm_ollama_in_background(model: &str) {
     });
 }
 
-/// Provider chain (user-specified): Groq → OpenRouter → Ollama local →
+/// Provider chain (user-specified): Groq → Mistral → Ollama local →
 /// deterministic output. Keys come from env first (`GROQ_API_KEY`,
-/// `OPENROUTER_API_KEY`), then `~/Library/Application Support/wiflow/keys.json`
-/// (`groq_api_key` / `openrouter_api_key` fields) — never stored in the repo.
+/// `MISTRAL_API_KEY`), then `~/Library/Application Support/wiflow/keys.json`
+/// (`groq_api_key` / `mistral_api_key` fields) — never stored in the repo.
 pub fn groq_key() -> Option<String> {
     resolve_key(
         std::env::var("GROQ_API_KEY").ok(),
@@ -247,11 +284,11 @@ pub fn groq_key() -> Option<String> {
     )
 }
 
-pub fn openrouter_key() -> Option<String> {
+pub fn mistral_key() -> Option<String> {
     resolve_key(
-        std::env::var("OPENROUTER_API_KEY").ok(),
+        std::env::var("MISTRAL_API_KEY").ok(),
         &keys_file_path(),
-        "openrouter_api_key",
+        "mistral_api_key",
     )
 }
 
@@ -275,7 +312,7 @@ fn keys_file_path() -> std::path::PathBuf {
     crate::core::config::app_support_dir().join("keys.json")
 }
 
-/// Save one API key field (`groq_api_key` / `openrouter_api_key`), preserving
+/// Save one API key field (`groq_api_key` / `mistral_api_key`), preserving
 /// the sibling field. Empty value clears the field. Atomic write (never
 /// partial). Env vars still override the file at read time.
 pub fn save_key(field: &str, value: &str) -> Result<(), String> {
@@ -393,7 +430,7 @@ pub struct CleanupOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Provider {
     Groq,
-    OpenRouter,
+    Mistral,
     Ollama,
 }
 
@@ -401,7 +438,7 @@ impl Provider {
     fn name(self) -> &'static str {
         match self {
             Provider::Groq => "Groq",
-            Provider::OpenRouter => "OpenRouter",
+            Provider::Mistral => "Mistral",
             Provider::Ollama => "Ollama",
         }
     }
@@ -413,8 +450,7 @@ impl Provider {
             _ if status_is(err, 401) => {
                 "rejected the API key (HTTP 401); update it in AI Keys & Models in the menu bar"
             }
-            Provider::Groq => "tokens/rate limit exhausted",
-            Provider::OpenRouter => "tokens/credits exhausted",
+            Provider::Groq | Provider::Mistral => "tokens/rate limit exhausted",
             Provider::Ollama => "quota exhausted",
         };
         format!(
@@ -429,7 +465,7 @@ impl Provider {
 fn provider_model(p: Provider, cfg: &crate::core::config::Config) -> &str {
     match p {
         Provider::Groq => &cfg.cleanup_groq_model,
-        Provider::OpenRouter => &cfg.cleanup_openrouter_model,
+        Provider::Mistral => &cfg.cleanup_mistral_model,
         Provider::Ollama => &cfg.cleanup_model,
     }
 }
@@ -443,7 +479,7 @@ fn try_provider_model(
     system: Option<&str>,
     budget: &CleanupBudget,
 ) -> Result<String, String> {
-    let timeout = budget.remaining()?;
+    let timeout = budget.remaining()?.min(budget.cloud_timeout);
     match p {
         Provider::Groq => {
             let key = groq_key()
@@ -454,19 +490,21 @@ fn try_provider_model(
                 model,
                 transcript,
                 system,
+                budget.reasoning_effort,
                 timeout,
             )
         }
-        Provider::OpenRouter => {
-            let key = openrouter_key().ok_or(
-                "no OpenRouter API key — set OPENROUTER_API_KEY or add openrouter_api_key to keys.json",
+        Provider::Mistral => {
+            let key = mistral_key().ok_or(
+                "no Mistral API key — set MISTRAL_API_KEY or add mistral_api_key to keys.json",
             )?;
             chat_completion(
-                "https://openrouter.ai/api/v1/chat/completions",
+                "https://api.mistral.ai/v1/chat/completions",
                 &key,
                 model,
                 transcript,
                 system,
+                budget.reasoning_effort,
                 timeout,
             )
         }
@@ -474,17 +512,17 @@ fn try_provider_model(
     }
 }
 
-/// Model to retry with after the primary fails, if any. Ollama never retries:
-/// the shared fallback setting holds a cloud model id (default
-/// `qwen/qwen3.8-27b`) that is not installed locally.
+/// Model to retry with after the primary fails, if any. Only Groq retries:
+/// the shared fallback setting holds a Groq model id (default
+/// `qwen/qwen3.8-27b`), which Mistral rejects and Ollama does not have.
 fn retry_model<'a>(p: Provider, primary: &str, fallback: &'a str) -> Option<&'a str> {
-    (p != Provider::Ollama && fallback != primary).then_some(fallback)
+    (p == Provider::Groq && fallback != primary).then_some(fallback)
 }
 
 /// Explicit retry: after the primary model fails on a provider, retry the
 /// SAME provider with `cleanup_fallback_model` before moving down the chain.
 /// The fallback error stands when the fallback equals the primary.
-/// Ollama never retries with the fallback model (see `retry_model`).
+/// Only Groq retries with the fallback model (see `retry_model`).
 fn try_provider_with_retry(
     p: Provider,
     cfg: &crate::core::config::Config,
@@ -523,14 +561,14 @@ fn retry_error(primary: String, retry: String) -> String {
 fn has_key(p: Provider) -> bool {
     match p {
         Provider::Groq => groq_key().is_some(),
-        Provider::OpenRouter => openrouter_key().is_some(),
+        Provider::Mistral => mistral_key().is_some(),
         Provider::Ollama => true,
     }
 }
 
 /// Providers to try, in order, for one cleanup or edit. `configured` is
-/// `cleanup_provider`, `fallback` is `cleanup_limit_fallback`. Skipped
-/// providers are left out; Ollama is never skipped and always last. The
+/// `cleanup_provider`, `fallback` is `cleanup_limit_fallback`. Skipped and
+/// keyless providers are left out; Ollama is never skipped and always last. The
 /// bool is true when the first entry is the explicitly chosen provider:
 /// its non-key, non-limit errors end the call (today's rule).
 fn route(
@@ -540,7 +578,7 @@ fn route(
     skipped: impl Fn(Provider) -> bool,
 ) -> (Vec<Provider>, bool) {
     let auto = |leave_out: Option<Provider>| -> Vec<Provider> {
-        [Provider::Groq, Provider::OpenRouter]
+        [Provider::Groq, Provider::Mistral]
             .into_iter()
             .filter(|&p| Some(p) != leave_out && has_key(p) && !skipped(p))
             .chain([Provider::Ollama])
@@ -548,7 +586,7 @@ fn route(
     };
     let chosen = match configured {
         "groq" => Provider::Groq,
-        "openrouter" => Provider::OpenRouter,
+        "mistral" => Provider::Mistral,
         "ollama" => return (vec![Provider::Ollama], true),
         _ => return (auto(None), false),
     };
@@ -557,7 +595,8 @@ fn route(
     } else {
         vec![Provider::Ollama]
     };
-    if skipped(chosen) {
+    // A chosen provider without a saved key falls back like a skipped one.
+    if skipped(chosen) || !has_key(chosen) {
         (rest, false)
     } else {
         (std::iter::once(chosen).chain(rest).collect(), true)
@@ -622,6 +661,21 @@ fn route_for(cfg: &crate::core::config::Config) -> (Vec<Provider>, bool) {
     )
 }
 
+/// Providers for a code fix: Groq, then Mistral, each only with a key and
+/// not skipped, unless `provider` is "ollama"; Ollama always last.
+fn code_route(
+    provider: &str,
+    has_key: impl Fn(Provider) -> bool,
+    skipped: impl Fn(Provider) -> bool,
+) -> Vec<Provider> {
+    let cloud = provider != "ollama";
+    [Provider::Groq, Provider::Mistral]
+        .into_iter()
+        .filter(|&p| cloud && has_key(p) && !skipped(p))
+        .chain([Provider::Ollama])
+        .collect()
+}
+
 /// Run the full provider chain. Never fails: worst case the input is
 /// returned unchanged with issues recorded for the UI alert.
 pub fn clean_chain(transcript: &str, cfg: &crate::core::config::Config) -> CleanupOutcome {
@@ -668,6 +722,34 @@ pub fn edit_chat(
     .map_err(|f| edit_error(&f))
 }
 
+/// One code fix: Groq gpt-oss-120b, then Mistral Codestral, then the local
+/// coder model (see `code_route`). Any failure moves down the list; a token
+/// limit starts the usual skip period.
+pub fn code_chat(
+    system: &str,
+    user: &str,
+    cfg: &crate::core::config::Config,
+) -> Result<String, String> {
+    let budget = CleanupBudget::for_code();
+    let now = Instant::now();
+    let order = code_route(&cfg.code_fix_provider, has_key, |p| {
+        skips().is_skipped(p, now)
+    });
+    let model = |p| match p {
+        Provider::Groq => CODE_GROQ_MODEL,
+        Provider::Mistral => CODE_MISTRAL_MODEL,
+        Provider::Ollama => CODE_OLLAMA_MODEL,
+    };
+    walk(
+        &order,
+        false,
+        &mut Vec::new(),
+        |p| try_provider_model(p, model(p), user, Some(system), &budget),
+        start_skip,
+    )
+    .map_err(|f| edit_error(&f))
+}
+
 fn edit_error(failures: &[(Provider, String)]) -> String {
     failures
         .iter()
@@ -700,8 +782,8 @@ pub fn check_keys() -> String {
             probe("https://api.groq.com/openai/v1/models", groq_key()),
         ),
         key_verdict(
-            "OpenRouter",
-            probe("https://openrouter.ai/api/v1/key", openrouter_key()),
+            "Mistral",
+            probe("https://api.mistral.ai/v1/models", mistral_key()),
         ),
     ]
     .join("\n")
@@ -716,6 +798,11 @@ fn key_verdict(name: &str, result: Option<Result<(), String>>) -> String {
         }
         Some(Err(e)) => format!("{name}: couldn't check ({})", truncate(&e)),
     }
+}
+
+/// Finish reasons meaning the reply was cut short (Mistral adds the last two).
+fn cut_off(reason: Option<&str>) -> bool {
+    matches!(reason, Some("length" | "model_length" | "error"))
 }
 
 /// True when `err` carries this HTTP status ("HTTP 429 …"). Matching the
@@ -815,16 +902,13 @@ fn key_hint(err: &str) -> &'static str {
     }
 }
 
-/// OpenAI-compatible chat completion (Groq + OpenRouter share the shape).
-/// `system: None` uses the cleanup SYSTEM_PROMPT (existing behavior).
-fn chat_completion(
-    url: &str,
-    key: &str,
+/// Request body for an OpenAI-compatible chat completion.
+fn chat_body(
     model: &str,
     user_content: &str,
     system: Option<&str>,
-    timeout: Duration,
-) -> Result<String, String> {
+    reasoning_effort: &str,
+) -> serde_json::Value {
     let mut body = json!({
         "model": model,
         "messages": [
@@ -833,10 +917,25 @@ fn chat_completion(
         ],
         "temperature": 0.0,
     });
-    // gpt-oss reasons at "medium" by default; cleanup needs no deep thought.
+    // gpt-oss reasons at "medium" by default; cleanup asks for "low".
     if model.contains("gpt-oss") {
-        body["reasoning_effort"] = json!("low");
+        body["reasoning_effort"] = json!(reasoning_effort);
     }
+    body
+}
+
+/// OpenAI-compatible chat completion (Groq + Mistral share the shape).
+/// `system: None` uses the cleanup SYSTEM_PROMPT (existing behavior).
+fn chat_completion(
+    url: &str,
+    key: &str,
+    model: &str,
+    user_content: &str,
+    system: Option<&str>,
+    reasoning_effort: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let body = chat_body(model, user_content, system, reasoning_effort);
     let resp = http()
         .post(url)
         .timeout(timeout)
@@ -848,7 +947,7 @@ fn chat_completion(
             other => format!("{other}"),
         })?;
     let v: serde_json::Value = resp.into_json().map_err(|e| format!("bad json: {e:?}"))?;
-    if v["choices"][0]["finish_reason"] == "length" {
+    if cut_off(v["choices"][0]["finish_reason"].as_str()) {
         return Err("cleanup output truncated".into());
     }
     v["choices"][0]["message"]["content"]
@@ -890,12 +989,15 @@ fn ollama_chat(
             // the moment the model reaches for XML or a new section.
             "options": budget.ollama_options(prompt),
             // Keep weights resident in unified memory (no reload latency).
-            "keep_alive": -1,
+            "keep_alive": budget.ollama_keep_alive.map_or(json!(-1), |k| json!(k)),
         }))
         .map_err(|e| {
             // A timeout almost always means the model was unloaded (3.4 s cold
             // vs 0.12 s warm, measured): reload it so the next call is fast.
-            warm_ollama_in_background(model);
+            // Not for code fixes: that would pin the coder model in memory.
+            if budget.ollama_keep_alive.is_none() {
+                warm_ollama_in_background(model);
+            }
             format!("generate failed: {e:?}")
         })?;
     mark_ollama_used();
@@ -1285,6 +1387,7 @@ fn synthesize_context_with_key(
         &cfg.context_model,
         &prompt,
         Some(CONTEXT_PROMPT),
+        "low",
         CONTEXT_TIMEOUT,
     ) {
         CACHE.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -1314,9 +1417,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_cloud_providers_retry_with_the_fallback_model() {
+    fn only_groq_retries_with_the_fallback_model() {
         assert_eq!(retry_model(Provider::Groq, "a", "b"), Some("b"));
-        assert_eq!(retry_model(Provider::OpenRouter, "a", "b"), Some("b"));
+        assert_eq!(
+            retry_model(Provider::Mistral, "a", "b"),
+            None,
+            "the shared fallback is a Groq model id"
+        );
         assert_eq!(
             retry_model(Provider::Groq, "a", "a"),
             None,
@@ -1329,7 +1436,7 @@ mod tests {
         );
     }
 
-    use Provider::{Groq, Ollama, OpenRouter};
+    use Provider::{Groq, Mistral, Ollama};
 
     #[test]
     fn route_without_limits_matches_todays_order() {
@@ -1338,7 +1445,12 @@ mod tests {
         let free = |_: Provider| false;
         assert_eq!(
             route("auto", "ollama", keys, free),
-            (vec![Groq, OpenRouter, Ollama], false)
+            (vec![Groq, Mistral, Ollama], false)
+        );
+        // OpenRouter was removed: a stray "openrouter" behaves as auto.
+        assert_eq!(
+            route("openrouter", "ollama", keys, free),
+            (vec![Groq, Mistral, Ollama], false)
         );
         assert_eq!(route("", "auto", no_keys, free), (vec![Ollama], false));
         assert_eq!(
@@ -1347,8 +1459,8 @@ mod tests {
         );
         assert_eq!(route("ollama", "auto", keys, free), (vec![Ollama], true));
         assert_eq!(
-            route("openrouter", "auto", keys, free),
-            (vec![OpenRouter, Groq, Ollama], true)
+            route("mistral", "auto", keys, free),
+            (vec![Mistral, Groq, Ollama], true)
         );
         assert_eq!(
             route("groq", "bogus", keys, free),
@@ -1366,15 +1478,32 @@ mod tests {
         );
         assert_eq!(
             route("groq", "auto", keys, groq_limited),
-            (vec![OpenRouter, Ollama], false)
+            (vec![Mistral, Ollama], false)
         );
         assert_eq!(
             route("auto", "ollama", keys, groq_limited),
-            (vec![OpenRouter, Ollama], false)
+            (vec![Mistral, Ollama], false)
         );
         assert_eq!(
-            route("groq", "auto", |p| p != OpenRouter, groq_limited),
+            route("groq", "auto", |p| p != Mistral, groq_limited),
             (vec![Ollama], false)
+        );
+    }
+
+    #[test]
+    fn route_explicit_provider_without_a_key_falls_back() {
+        let no_skips = |_: Provider| false;
+        assert_eq!(
+            route("mistral", "ollama", |p| p != Mistral, no_skips),
+            (vec![Ollama], false)
+        );
+        assert_eq!(
+            route("mistral", "auto", |p| p != Mistral, no_skips),
+            (vec![Groq, Ollama], false)
+        );
+        assert_eq!(
+            route("groq", "auto", |p| p != Groq, no_skips),
+            (vec![Mistral, Ollama], false)
         );
     }
 
@@ -1429,6 +1558,34 @@ mod tests {
             issues,
             ["Groq tokens/rate limit exhausted — falling back to Ollama"]
         );
+    }
+
+    #[test]
+    fn walk_moves_from_a_limited_groq_to_mistral() {
+        let mut issues = Vec::new();
+        let mut limits = Vec::new();
+        let out = walk(
+            &[Groq, Mistral, Ollama],
+            false,
+            &mut issues,
+            |p| match p {
+                Groq => Err("HTTP 429 (retry after 30s)".into()),
+                _ => Ok("fixed".into()),
+            },
+            |p, d, next| limits.push((p, d, next)),
+        );
+        assert_eq!(out, Ok("fixed".to_string()));
+        assert_eq!(limits, [(Groq, Duration::from_secs(60), Mistral)]);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("falling back to Mistral"), "{issues:?}");
+    }
+
+    #[test]
+    fn cut_off_reasons_count_as_truncation() {
+        for r in ["length", "model_length", "error"] {
+            assert!(cut_off(Some(r)), "{r}");
+        }
+        assert!(!cut_off(Some("stop")) && !cut_off(None));
     }
 
     #[test]
@@ -1500,9 +1657,7 @@ mod tests {
         assert!(budget.remaining().unwrap() <= first);
         let expired = CleanupBudget {
             deadline: std::time::Instant::now() - Duration::from_millis(1),
-            ollama_timeout: OLLAMA_TIMEOUT,
-            ollama_stop: DICTATION_STOP,
-            ollama_token_cap: None,
+            ..CleanupBudget::new(0)
         };
         assert_eq!(
             expired.remaining().unwrap_err(),
@@ -1643,20 +1798,20 @@ mod tests {
         );
         assert!(s.is_skipped(Provider::Groq, now + Duration::from_secs(11)));
         assert!(!s.is_skipped(Provider::Groq, now + Duration::from_secs(12)));
-        assert!(!s.is_skipped(Provider::OpenRouter, now));
+        assert!(!s.is_skipped(Provider::Mistral, now));
         assert_eq!(
             s.notice.take().as_deref(),
             Some("Groq is out of tokens; using Ollama for about 1 min.")
         );
         s.start(
-            Provider::OpenRouter,
+            Provider::Mistral,
             Duration::from_secs(150),
             now,
             Provider::Groq,
         );
         assert_eq!(
             s.notice.as_deref(),
-            Some("OpenRouter is out of tokens; using Groq for about 3 min.")
+            Some("Mistral is out of tokens; using Groq for about 3 min.")
         );
         s.notice = None;
         s.start(
@@ -1676,7 +1831,7 @@ mod tests {
     fn live_key_check() {
         let verdict = check_keys();
         println!("{verdict}");
-        assert!(verdict.starts_with("Groq: ") && verdict.contains("\nOpenRouter: "));
+        assert!(verdict.starts_with("Groq: ") && verdict.contains("\nMistral: "));
     }
 
     #[test]
@@ -1707,8 +1862,8 @@ mod tests {
             );
         }
         assert_eq!(
-            key_verdict("OpenRouter", Some(Err("HTTP 503".into()))),
-            "OpenRouter: couldn't check (HTTP 503)"
+            key_verdict("Mistral", Some(Err("HTTP 503".into()))),
+            "Mistral: couldn't check (HTTP 503)"
         );
     }
 
@@ -1773,7 +1928,7 @@ mod tests {
         let path = dir.join("keys.json");
         std::fs::write(
             &path,
-            r#"{"groq_api_key":"file-key","openrouter_api_key":"file-or-key"}"#,
+            r#"{"groq_api_key":"file-key","mistral_api_key":"file-mistral-key"}"#,
         )
         .unwrap();
         assert_eq!(
@@ -1781,8 +1936,8 @@ mod tests {
             Some("file-key".into())
         );
         assert_eq!(
-            resolve_key(None, &path, "openrouter_api_key"),
-            Some("file-or-key".into())
+            resolve_key(None, &path, "mistral_api_key"),
+            Some("file-mistral-key".into())
         );
         assert_eq!(
             resolve_key(Some("env-key".into()), &path, "groq_api_key"),
@@ -1922,22 +2077,22 @@ mod tests {
         let p = std::env::temp_dir().join("wiflow_keys_test.json");
         let _ = std::fs::remove_file(&p);
         save_key_to(&p, "groq_api_key", "gsk-test").unwrap();
-        save_key_to(&p, "openrouter_api_key", "sk-or-test").unwrap();
+        save_key_to(&p, "mistral_api_key", "mistral-test").unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["groq_api_key"], "gsk-test");
-        assert_eq!(v["openrouter_api_key"], "sk-or-test");
+        assert_eq!(v["mistral_api_key"], "mistral-test");
         // Overwrite one, sibling untouched; clear removes the field.
         save_key_to(&p, "groq_api_key", "gsk-new").unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["groq_api_key"], "gsk-new");
-        assert_eq!(v["openrouter_api_key"], "sk-or-test");
+        assert_eq!(v["mistral_api_key"], "mistral-test");
         save_key_to(&p, "groq_api_key", "").unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert!(v.get("groq_api_key").is_none());
-        assert_eq!(v["openrouter_api_key"], "sk-or-test");
+        assert_eq!(v["mistral_api_key"], "mistral-test");
         // Corrupt file never blocks a save (starts fresh, keeps valid keys).
         std::fs::write(&p, "{nope").unwrap();
         save_key_to(&p, "groq_api_key", "gsk-again").unwrap();
@@ -2037,5 +2192,89 @@ mod tests {
         println!("{out:?}");
         assert!(out.issues.is_empty(), "Groq was called: {:?}", out.issues);
         assert!(!out.text.trim().is_empty());
+    }
+
+    #[test]
+    fn code_route_tries_groq_then_mistral_then_local() {
+        let yes = |_: Provider| true;
+        let no = |_: Provider| false;
+        assert_eq!(code_route("groq", yes, no), vec![Groq, Mistral, Ollama]);
+        assert_eq!(code_route("", yes, no), vec![Groq, Mistral, Ollama]);
+        assert_eq!(code_route("ollama", yes, no), vec![Ollama]);
+        assert_eq!(code_route("groq", no, no), vec![Ollama]);
+        assert_eq!(code_route("groq", |p| p == Groq, no), vec![Groq, Ollama]);
+        assert_eq!(
+            code_route("groq", yes, |p| p == Groq),
+            vec![Mistral, Ollama]
+        );
+        assert_eq!(
+            code_route("groq", yes, |p| p == Mistral),
+            vec![Groq, Ollama]
+        );
+    }
+
+    #[test]
+    fn mistral_limits_read_like_groq() {
+        assert_eq!(
+            Mistral.quota_issue("HTTP 429 (retry after 30s)", Ollama),
+            "Mistral tokens/rate limit exhausted — falling back to Ollama"
+        );
+    }
+
+    /// Network: needs a Mistral key. Checks both Mistral models answer.
+    /// `cargo test live_mistral_models_answer -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_mistral_models_answer() {
+        let budget = CleanupBudget::for_code();
+        let cleanup_model = crate::core::config::Config::default().cleanup_mistral_model;
+        for model in [cleanup_model.as_str(), CODE_MISTRAL_MODEL] {
+            let t = Instant::now();
+            let reply = try_provider_model(
+                Mistral,
+                model,
+                "Fix this line: return 'Total: ' + total\nError: TypeError: can only concatenate str (not \"int\") to str",
+                Some("You fix code. Reply with only the corrected line."),
+                &budget,
+            );
+            println!("{model} in {:?}: {reply:?}", t.elapsed());
+            let reply = reply.unwrap();
+            assert!(
+                reply.contains("str(total)") || reply.contains("{total}"),
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_budget_is_long_and_lets_the_coder_unload() {
+        let code = CleanupBudget::for_code();
+        assert!(code.remaining().unwrap() > Duration::from_secs(100));
+        assert_eq!(code.cloud_timeout, Duration::from_secs(20));
+        assert_eq!(code.ollama_keep_alive, Some("5m"));
+        assert_eq!(code.reasoning_effort, "medium");
+        let opts = code.ollama_options("x");
+        assert_eq!(opts["num_predict"], 2500);
+        assert_eq!(opts["num_ctx"], 8192);
+        assert_eq!(opts["stop"], json!([]));
+        // Cleanup and text edits keep their limits.
+        assert_eq!(
+            CleanupBudget::for_edit().ollama_options("x")["num_ctx"],
+            4096
+        );
+        assert_eq!(CleanupBudget::new(0).ollama_keep_alive, None);
+        assert_eq!(CleanupBudget::new(0).reasoning_effort, "low");
+    }
+
+    #[test]
+    fn gpt_oss_reasoning_effort_comes_from_the_caller() {
+        let body = chat_body("openai/gpt-oss-120b", "u", None, "medium");
+        assert_eq!(body["reasoning_effort"], "medium");
+        let body = chat_body("openai/gpt-oss-20b", "u", None, "low");
+        assert_eq!(body["reasoning_effort"], "low");
+        let body = chat_body("llama-3.3-70b", "u", Some("s"), "medium");
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["messages"][0]["content"], "s");
+        assert_eq!(body["temperature"], 0.0);
     }
 }

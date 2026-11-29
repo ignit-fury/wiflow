@@ -160,7 +160,7 @@ pub fn run_simulate_hold(args: &SimulateArgs) {
             let rtf = ms as f64 / kept_ms.max(1.0);
             info!("transcribed in {ms}ms (RTF {rtf:.2})");
             // Same routing as the daemon: deterministic-clean transcripts
-            // skip the LLM chain; complex ones run it (Groq→OpenRouter→
+            // skip the LLM chain; complex ones run it (Groq→Mistral→
             // Ollama) with the focused-app context synthesized first.
             let provider = crate::core::traits::ChainProvider;
             let route = provider.prepare_route(&text, &cfg);
