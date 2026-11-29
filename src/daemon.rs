@@ -301,10 +301,23 @@ fn pipeline_on_worker(
         return;
     }
     let cfg = crate::core::config::load_config();
-    // Voice-edit hold: read the selection while the instruction is transcribed.
-    // Skipped when cleanup is off: the edit is refused then, so no Cmd+C.
-    let selection = (edit_mode && cfg.cleanup_enabled)
-        .then(|| std::thread::spawn(crate::platform::macos::selection::selected_text));
+    // Voice-edit hold: read the selection and the front app while the
+    // instruction is transcribed. Skipped when cleanup is off: the edit is
+    // refused then, so no Cmd+C.
+    let edit_inputs = if edit_mode && cfg.cleanup_enabled {
+        EditInputs {
+            // First: the selection read's Cmd+C fallback replaces the clipboard.
+            clipboard: crate::platform::macos::selection::clipboard_text(),
+            selection: Some(std::thread::spawn(
+                crate::platform::macos::selection::selected_text,
+            )),
+            app: Some(std::thread::spawn(
+                crate::platform::macos::context::focused_app_name,
+            )),
+        }
+    } else {
+        EditInputs::default()
+    };
     // Context needs the focused app (~200 ms osascript); read it while STT
     // runs instead of after. Same gate as the context step below.
     let key_present = crate::core::cleanup::groq_key().is_some();
@@ -337,7 +350,7 @@ fn pipeline_on_worker(
     );
     if edit_mode {
         finish_edit(
-            selection,
+            edit_inputs,
             &text,
             &cfg,
             duration_ms,
@@ -429,11 +442,20 @@ fn pipeline_on_worker(
     });
 }
 
+/// What an edit hold reads at release: the selection and the front app
+/// (threads, joined after transcription) and the clipboard (read first).
+#[derive(Default)]
+struct EditInputs {
+    selection: Option<std::thread::JoinHandle<Option<String>>>,
+    app: Option<std::thread::JoinHandle<Option<String>>>,
+    clipboard: Option<String>,
+}
+
 /// Voice-edit tail of the pipeline: spoken instruction + selection in, edited
 /// text out. Every failure leaves the user's text alone: a notice goes out and
 /// the session ends with an empty `Done`.
 fn finish_edit(
-    selection: Option<std::thread::JoinHandle<Option<String>>>,
+    inputs: EditInputs,
     instruction: &str,
     cfg: &crate::core::config::Config,
     duration_ms: u64,
@@ -442,7 +464,7 @@ fn finish_edit(
     // AX-only read of the current selection, to catch a moved selection.
     recheck: impl FnOnce() -> Option<String>,
 ) {
-    let selected = selection.and_then(|h| h.join().ok().flatten());
+    let selected = inputs.selection.and_then(|h| h.join().ok().flatten());
     let end = |text: String| {
         let _ = proxy.send_event(DaemonEvent::Done {
             text,
@@ -455,7 +477,25 @@ fn finish_edit(
         return end(String::new());
     }
     let t0 = Instant::now();
-    let result = crate::core::edit::run(instruction, selected.as_deref(), cfg);
+    let app = inputs.app.and_then(|h| h.join().ok().flatten());
+    let result = if app
+        .as_deref()
+        .is_some_and(crate::core::edit::is_code_editor)
+    {
+        let error = inputs
+            .clipboard
+            .as_deref()
+            .zip(selected.as_deref())
+            .and_then(|(clip, sel)| crate::core::edit::error_from_clipboard(clip, sel));
+        tracing::info!(
+            "code fix in {} (error from clipboard: {})",
+            app.as_deref().unwrap_or_default(),
+            error.is_some()
+        );
+        crate::core::edit::run_code(instruction, selected.as_deref(), error.as_deref(), cfg)
+    } else {
+        crate::core::edit::run(instruction, selected.as_deref(), cfg)
+    };
     if let Some(notice) = crate::core::cleanup::take_limit_notice() {
         let _ = proxy.send_event(DaemonEvent::Notice(notice));
     }
@@ -881,7 +921,15 @@ mod tests {
     fn edit_without_selection_notices_then_ends_empty() {
         let rec = Recorder::default();
         let cfg = crate::core::config::Config::default();
-        finish_edit(None, "make it shorter", &cfg, 1, 0.0, &rec, || None);
+        finish_edit(
+            EditInputs::default(),
+            "make it shorter",
+            &cfg,
+            1,
+            0.0,
+            &rec,
+            || None,
+        );
         let ev = rec.0.lock().unwrap();
         assert_eq!(ev.len(), 2);
         assert!(ev[0].starts_with("notice:") && ev[0].contains("Select text first"));
@@ -892,8 +940,28 @@ mod tests {
     fn edit_without_instruction_only_ends_empty() {
         let rec = Recorder::default();
         let cfg = crate::core::config::Config::default();
-        finish_edit(None, "  ", &cfg, 1, 0.0, &rec, || None);
+        finish_edit(EditInputs::default(), "  ", &cfg, 1, 0.0, &rec, || None);
         assert_eq!(*rec.0.lock().unwrap(), vec!["done:".to_string()]);
+    }
+
+    fn long_selection_notice(app: &'static str) -> String {
+        let rec = Recorder::default();
+        let cfg = crate::core::config::Config::default();
+        let inputs = EditInputs {
+            selection: Some(std::thread::spawn(|| Some("x".repeat(7000)))),
+            app: Some(std::thread::spawn(move || Some(app.to_string()))),
+            clipboard: Some("error: boom".into()),
+        };
+        finish_edit(inputs, "fix this", &cfg, 1, 0.0, &rec, || None);
+        let ev = rec.0.lock().unwrap();
+        assert_eq!(ev[1], "done:");
+        ev[0].clone()
+    }
+
+    #[test]
+    fn a_hold_in_a_code_editor_is_a_code_fix() {
+        assert!(long_selection_notice("Code").contains("too long to fix"));
+        assert!(long_selection_notice("Notes").contains("too long to edit"));
     }
 
     #[test]

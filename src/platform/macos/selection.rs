@@ -61,6 +61,12 @@ pub fn selected_text_ax() -> Option<String> {
     super::secure::focused_string_attribute("AXSelectedText")
 }
 
+/// Text on the clipboard now (the code fix's error input). `None` when it
+/// is empty or not text.
+pub fn clipboard_text() -> Option<String> {
+    Clipboard::new().ok()?.get_text().ok().and_then(usable)
+}
+
 fn usable(text: String) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
