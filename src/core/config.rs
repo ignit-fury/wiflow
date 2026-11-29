@@ -25,7 +25,7 @@ pub struct Config {
     pub model: ModelChoice,
     #[serde(default)]
     pub launch_at_login: bool,
-    /// LLM cleanup (provider chain: Groq → OpenRouter → Ollama local): on by
+    /// LLM cleanup (provider chain: Groq → Mistral → Ollama local): on by
     /// default, skips instantly when nothing is configured/reachable so the
     /// deterministic output stands.
     #[serde(default = "default_true")]
@@ -35,11 +35,12 @@ pub struct Config {
     pub cleanup_model: String,
     #[serde(default = "default_groq_model")]
     pub cleanup_groq_model: String,
-    #[serde(default = "default_openrouter_model")]
-    pub cleanup_openrouter_model: String,
-    /// "auto" = Groq → OpenRouter → Ollama chain; explicit "groq" /
-    /// "openrouter" / "ollama" = only that provider; on key or limit errors an
-    /// explicit provider falls back per `cleanup_limit_fallback`.
+    #[serde(default = "default_mistral_model")]
+    pub cleanup_mistral_model: String,
+    /// "auto" = Groq → Mistral → Ollama chain; explicit "groq" /
+    /// "mistral" / "ollama" = only that provider; on key or limit errors an
+    /// explicit provider falls back per `cleanup_limit_fallback`. A saved
+    /// "openrouter" (removed provider) loads as "auto".
     #[serde(default)]
     pub cleanup_provider: String,
     /// Used while a cloud key is skipped after a token limit (HTTP 429/402):
@@ -52,9 +53,9 @@ pub struct Config {
     /// other value behaves as "groq". Dictation cleanup does not use it.
     #[serde(default = "default_code_fix_provider")]
     pub code_fix_provider: String,
-    /// Post-Processing Fallback: when the primary model fails on a cloud
-    /// provider (Groq, OpenRouter), the SAME provider is retried with this
-    /// model before moving down the chain. Ollama never retries with it.
+    /// Post-Processing Fallback: when the primary model fails on Groq, Groq
+    /// is retried with this model (a Groq model id) before moving down the
+    /// chain. Mistral and Ollama never retry with it.
     #[serde(default = "default_fallback_model")]
     pub cleanup_fallback_model: String,
     /// Context-synthesis layer (focused app → 2-sentence context hint).
@@ -88,8 +89,8 @@ fn default_ollama_model() -> String {
 fn default_groq_model() -> String {
     "openai/gpt-oss-20b".into()
 }
-fn default_openrouter_model() -> String {
-    "meta-llama/llama-3.3-70b:free".into()
+fn default_mistral_model() -> String {
+    "mistral-small-latest".into()
 }
 fn default_fallback_model() -> String {
     "qwen/qwen3.8-27b".into()
@@ -122,7 +123,7 @@ impl Default for Config {
             cleanup_enabled: true,
             cleanup_model: "llama3.2:3b".into(),
             cleanup_groq_model: "openai/gpt-oss-20b".into(),
-            cleanup_openrouter_model: "meta-llama/llama-3.3-70b:free".into(),
+            cleanup_mistral_model: "mistral-small-latest".into(),
             cleanup_provider: "auto".into(),
             cleanup_limit_fallback: "ollama".into(),
             code_fix_provider: "groq".into(),
@@ -161,10 +162,15 @@ pub fn corrections_path() -> PathBuf {
 }
 
 pub fn load_config_from(path: &Path) -> Config {
-    std::fs::read_to_string(path)
+    let mut cfg: Config = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // OpenRouter was removed; its saved choice now means the auto chain.
+    if cfg.cleanup_provider == "openrouter" {
+        cfg.cleanup_provider = "auto".into();
+    }
+    cfg
 }
 
 pub fn load_config() -> Config {
@@ -342,7 +348,7 @@ mod tests {
             cleanup_enabled: true,
             cleanup_model: "llama3.2:1b".into(),
             cleanup_groq_model: "openai/gpt-oss-20b".into(),
-            cleanup_openrouter_model: "meta-llama/llama-3.3-70b:free".into(),
+            cleanup_mistral_model: "mistral-small-latest".into(),
             cleanup_provider: "auto".into(),
             cleanup_limit_fallback: "auto".into(),
             code_fix_provider: "ollama".into(),
@@ -492,5 +498,24 @@ mod tests {
         );
         assert!(!agent.exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_openrouter_settings_load_as_auto_with_mistral_defaults() {
+        let p =
+            std::env::temp_dir().join(format!("wiflow_cfg_openrouter_{}.json", std::process::id()));
+        std::fs::write(
+            &p,
+            r#"{"cleanup_provider":"openrouter","cleanup_openrouter_model":"meta-llama/llama-3.3-70b:free"}"#,
+        )
+        .unwrap();
+        let cfg = load_config_from(&p);
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(cfg.cleanup_provider, "auto");
+        assert_eq!(cfg.cleanup_mistral_model, "mistral-small-latest");
+        assert_eq!(
+            Config::default().cleanup_mistral_model,
+            "mistral-small-latest"
+        );
     }
 }

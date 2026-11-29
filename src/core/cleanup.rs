@@ -32,6 +32,7 @@ const CODE_BUDGET: Duration = Duration::from_secs(120);
 const CODE_CLOUD_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CODE_GROQ_MODEL: &str = "openai/gpt-oss-120b";
 pub const CODE_OLLAMA_MODEL: &str = "qwen2.5-coder:7b";
+pub const CODE_MISTRAL_MODEL: &str = "codestral-latest";
 /// Context runs before the cleanup budget starts, so it gets its own short cap.
 const CONTEXT_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -51,7 +52,7 @@ struct CleanupBudget {
     ollama_stop: &'static [&'static str],
     /// Fixed Ollama output cap; `None` scales with the prompt (dictation).
     ollama_token_cap: Option<usize>,
-    /// Per-request cap for a cloud call (Groq, OpenRouter).
+    /// Per-request cap for a cloud call (Groq, Mistral).
     cloud_timeout: Duration,
     /// Ollama context window (`num_ctx`).
     ollama_num_ctx: usize,
@@ -271,10 +272,10 @@ fn warm_ollama_in_background(model: &str) {
     });
 }
 
-/// Provider chain (user-specified): Groq → OpenRouter → Ollama local →
+/// Provider chain (user-specified): Groq → Mistral → Ollama local →
 /// deterministic output. Keys come from env first (`GROQ_API_KEY`,
-/// `OPENROUTER_API_KEY`), then `~/Library/Application Support/wiflow/keys.json`
-/// (`groq_api_key` / `openrouter_api_key` fields) — never stored in the repo.
+/// `MISTRAL_API_KEY`), then `~/Library/Application Support/wiflow/keys.json`
+/// (`groq_api_key` / `mistral_api_key` fields) — never stored in the repo.
 pub fn groq_key() -> Option<String> {
     resolve_key(
         std::env::var("GROQ_API_KEY").ok(),
@@ -283,11 +284,11 @@ pub fn groq_key() -> Option<String> {
     )
 }
 
-pub fn openrouter_key() -> Option<String> {
+pub fn mistral_key() -> Option<String> {
     resolve_key(
-        std::env::var("OPENROUTER_API_KEY").ok(),
+        std::env::var("MISTRAL_API_KEY").ok(),
         &keys_file_path(),
-        "openrouter_api_key",
+        "mistral_api_key",
     )
 }
 
@@ -311,7 +312,7 @@ fn keys_file_path() -> std::path::PathBuf {
     crate::core::config::app_support_dir().join("keys.json")
 }
 
-/// Save one API key field (`groq_api_key` / `openrouter_api_key`), preserving
+/// Save one API key field (`groq_api_key` / `mistral_api_key`), preserving
 /// the sibling field. Empty value clears the field. Atomic write (never
 /// partial). Env vars still override the file at read time.
 pub fn save_key(field: &str, value: &str) -> Result<(), String> {
@@ -429,7 +430,7 @@ pub struct CleanupOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Provider {
     Groq,
-    OpenRouter,
+    Mistral,
     Ollama,
 }
 
@@ -437,7 +438,7 @@ impl Provider {
     fn name(self) -> &'static str {
         match self {
             Provider::Groq => "Groq",
-            Provider::OpenRouter => "OpenRouter",
+            Provider::Mistral => "Mistral",
             Provider::Ollama => "Ollama",
         }
     }
@@ -449,8 +450,7 @@ impl Provider {
             _ if status_is(err, 401) => {
                 "rejected the API key (HTTP 401); update it in AI Keys & Models in the menu bar"
             }
-            Provider::Groq => "tokens/rate limit exhausted",
-            Provider::OpenRouter => "tokens/credits exhausted",
+            Provider::Groq | Provider::Mistral => "tokens/rate limit exhausted",
             Provider::Ollama => "quota exhausted",
         };
         format!(
@@ -465,7 +465,7 @@ impl Provider {
 fn provider_model(p: Provider, cfg: &crate::core::config::Config) -> &str {
     match p {
         Provider::Groq => &cfg.cleanup_groq_model,
-        Provider::OpenRouter => &cfg.cleanup_openrouter_model,
+        Provider::Mistral => &cfg.cleanup_mistral_model,
         Provider::Ollama => &cfg.cleanup_model,
     }
 }
@@ -494,12 +494,12 @@ fn try_provider_model(
                 timeout,
             )
         }
-        Provider::OpenRouter => {
-            let key = openrouter_key().ok_or(
-                "no OpenRouter API key — set OPENROUTER_API_KEY or add openrouter_api_key to keys.json",
+        Provider::Mistral => {
+            let key = mistral_key().ok_or(
+                "no Mistral API key — set MISTRAL_API_KEY or add mistral_api_key to keys.json",
             )?;
             chat_completion(
-                "https://openrouter.ai/api/v1/chat/completions",
+                "https://api.mistral.ai/v1/chat/completions",
                 &key,
                 model,
                 transcript,
@@ -512,11 +512,11 @@ fn try_provider_model(
     }
 }
 
-/// Model to retry with after the primary fails, if any. Ollama never retries:
-/// the shared fallback setting holds a cloud model id (default
-/// `qwen/qwen3.8-27b`) that is not installed locally.
+/// Model to retry with after the primary fails, if any. Only Groq retries:
+/// the shared fallback setting holds a Groq model id (default
+/// `qwen/qwen3.8-27b`), which Mistral rejects and Ollama does not have.
 fn retry_model<'a>(p: Provider, primary: &str, fallback: &'a str) -> Option<&'a str> {
-    (p != Provider::Ollama && fallback != primary).then_some(fallback)
+    (p == Provider::Groq && fallback != primary).then_some(fallback)
 }
 
 /// Explicit retry: after the primary model fails on a provider, retry the
@@ -561,7 +561,7 @@ fn retry_error(primary: String, retry: String) -> String {
 fn has_key(p: Provider) -> bool {
     match p {
         Provider::Groq => groq_key().is_some(),
-        Provider::OpenRouter => openrouter_key().is_some(),
+        Provider::Mistral => mistral_key().is_some(),
         Provider::Ollama => true,
     }
 }
@@ -578,7 +578,7 @@ fn route(
     skipped: impl Fn(Provider) -> bool,
 ) -> (Vec<Provider>, bool) {
     let auto = |leave_out: Option<Provider>| -> Vec<Provider> {
-        [Provider::Groq, Provider::OpenRouter]
+        [Provider::Groq, Provider::Mistral]
             .into_iter()
             .filter(|&p| Some(p) != leave_out && has_key(p) && !skipped(p))
             .chain([Provider::Ollama])
@@ -586,7 +586,7 @@ fn route(
     };
     let chosen = match configured {
         "groq" => Provider::Groq,
-        "openrouter" => Provider::OpenRouter,
+        "mistral" => Provider::Mistral,
         "ollama" => return (vec![Provider::Ollama], true),
         _ => return (auto(None), false),
     };
@@ -660,16 +660,17 @@ fn route_for(cfg: &crate::core::config::Config) -> (Vec<Provider>, bool) {
     )
 }
 
-/// Providers for a code fix: Groq first unless `provider` is "ollama" or
-/// Groq has no key or is skipped; Ollama always last.
+/// Providers for a code fix: Groq, then Mistral, each only with a key and
+/// not skipped, unless `provider` is "ollama"; Ollama always last.
 fn code_route(
     provider: &str,
     has_key: impl Fn(Provider) -> bool,
     skipped: impl Fn(Provider) -> bool,
 ) -> Vec<Provider> {
-    let groq = provider != "ollama" && has_key(Provider::Groq) && !skipped(Provider::Groq);
-    groq.then_some(Provider::Groq)
+    let cloud = provider != "ollama";
+    [Provider::Groq, Provider::Mistral]
         .into_iter()
+        .filter(|&p| cloud && has_key(p) && !skipped(p))
         .chain([Provider::Ollama])
         .collect()
 }
@@ -720,7 +721,7 @@ pub fn edit_chat(
     .map_err(|f| edit_error(&f))
 }
 
-/// One code fix: Groq gpt-oss-120b, then the local coder model (see
+/// One code fix: Groq gpt-oss-120b, then Mistral Codestral, then the local coder model (see
 /// `code_route`). Any Groq failure moves on to Ollama; a token limit starts
 /// the usual skip period.
 pub fn code_chat(
@@ -734,8 +735,9 @@ pub fn code_chat(
         skips().is_skipped(p, now)
     });
     let model = |p| match p {
+        Provider::Groq => CODE_GROQ_MODEL,
+        Provider::Mistral => CODE_MISTRAL_MODEL,
         Provider::Ollama => CODE_OLLAMA_MODEL,
-        _ => CODE_GROQ_MODEL,
     };
     walk(
         &order,
@@ -779,8 +781,8 @@ pub fn check_keys() -> String {
             probe("https://api.groq.com/openai/v1/models", groq_key()),
         ),
         key_verdict(
-            "OpenRouter",
-            probe("https://openrouter.ai/api/v1/key", openrouter_key()),
+            "Mistral",
+            probe("https://api.mistral.ai/v1/models", mistral_key()),
         ),
     ]
     .join("\n")
@@ -916,7 +918,7 @@ fn chat_body(
     body
 }
 
-/// OpenAI-compatible chat completion (Groq + OpenRouter share the shape).
+/// OpenAI-compatible chat completion (Groq + Mistral share the shape).
 /// `system: None` uses the cleanup SYSTEM_PROMPT (existing behavior).
 fn chat_completion(
     url: &str,
@@ -1409,9 +1411,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_cloud_providers_retry_with_the_fallback_model() {
+    fn only_groq_retries_with_the_fallback_model() {
         assert_eq!(retry_model(Provider::Groq, "a", "b"), Some("b"));
-        assert_eq!(retry_model(Provider::OpenRouter, "a", "b"), Some("b"));
+        assert_eq!(
+            retry_model(Provider::Mistral, "a", "b"),
+            None,
+            "the shared fallback is a Groq model id"
+        );
         assert_eq!(
             retry_model(Provider::Groq, "a", "a"),
             None,
@@ -1424,7 +1430,7 @@ mod tests {
         );
     }
 
-    use Provider::{Groq, Ollama, OpenRouter};
+    use Provider::{Groq, Mistral, Ollama};
 
     #[test]
     fn route_without_limits_matches_todays_order() {
@@ -1433,7 +1439,12 @@ mod tests {
         let free = |_: Provider| false;
         assert_eq!(
             route("auto", "ollama", keys, free),
-            (vec![Groq, OpenRouter, Ollama], false)
+            (vec![Groq, Mistral, Ollama], false)
+        );
+        // OpenRouter was removed: a stray "openrouter" behaves as auto.
+        assert_eq!(
+            route("openrouter", "ollama", keys, free),
+            (vec![Groq, Mistral, Ollama], false)
         );
         assert_eq!(route("", "auto", no_keys, free), (vec![Ollama], false));
         assert_eq!(
@@ -1442,8 +1453,8 @@ mod tests {
         );
         assert_eq!(route("ollama", "auto", keys, free), (vec![Ollama], true));
         assert_eq!(
-            route("openrouter", "auto", keys, free),
-            (vec![OpenRouter, Groq, Ollama], true)
+            route("mistral", "auto", keys, free),
+            (vec![Mistral, Groq, Ollama], true)
         );
         assert_eq!(
             route("groq", "bogus", keys, free),
@@ -1461,14 +1472,14 @@ mod tests {
         );
         assert_eq!(
             route("groq", "auto", keys, groq_limited),
-            (vec![OpenRouter, Ollama], false)
+            (vec![Mistral, Ollama], false)
         );
         assert_eq!(
             route("auto", "ollama", keys, groq_limited),
-            (vec![OpenRouter, Ollama], false)
+            (vec![Mistral, Ollama], false)
         );
         assert_eq!(
-            route("groq", "auto", |p| p != OpenRouter, groq_limited),
+            route("groq", "auto", |p| p != Mistral, groq_limited),
             (vec![Ollama], false)
         );
     }
@@ -1736,20 +1747,20 @@ mod tests {
         );
         assert!(s.is_skipped(Provider::Groq, now + Duration::from_secs(11)));
         assert!(!s.is_skipped(Provider::Groq, now + Duration::from_secs(12)));
-        assert!(!s.is_skipped(Provider::OpenRouter, now));
+        assert!(!s.is_skipped(Provider::Mistral, now));
         assert_eq!(
             s.notice.take().as_deref(),
             Some("Groq is out of tokens; using Ollama for about 1 min.")
         );
         s.start(
-            Provider::OpenRouter,
+            Provider::Mistral,
             Duration::from_secs(150),
             now,
             Provider::Groq,
         );
         assert_eq!(
             s.notice.as_deref(),
-            Some("OpenRouter is out of tokens; using Groq for about 3 min.")
+            Some("Mistral is out of tokens; using Groq for about 3 min.")
         );
         s.notice = None;
         s.start(
@@ -1769,7 +1780,7 @@ mod tests {
     fn live_key_check() {
         let verdict = check_keys();
         println!("{verdict}");
-        assert!(verdict.starts_with("Groq: ") && verdict.contains("\nOpenRouter: "));
+        assert!(verdict.starts_with("Groq: ") && verdict.contains("\nMistral: "));
     }
 
     #[test]
@@ -1800,8 +1811,8 @@ mod tests {
             );
         }
         assert_eq!(
-            key_verdict("OpenRouter", Some(Err("HTTP 503".into()))),
-            "OpenRouter: couldn't check (HTTP 503)"
+            key_verdict("Mistral", Some(Err("HTTP 503".into()))),
+            "Mistral: couldn't check (HTTP 503)"
         );
     }
 
@@ -1866,7 +1877,7 @@ mod tests {
         let path = dir.join("keys.json");
         std::fs::write(
             &path,
-            r#"{"groq_api_key":"file-key","openrouter_api_key":"file-or-key"}"#,
+            r#"{"groq_api_key":"file-key","mistral_api_key":"file-mistral-key"}"#,
         )
         .unwrap();
         assert_eq!(
@@ -1874,8 +1885,8 @@ mod tests {
             Some("file-key".into())
         );
         assert_eq!(
-            resolve_key(None, &path, "openrouter_api_key"),
-            Some("file-or-key".into())
+            resolve_key(None, &path, "mistral_api_key"),
+            Some("file-mistral-key".into())
         );
         assert_eq!(
             resolve_key(Some("env-key".into()), &path, "groq_api_key"),
@@ -2015,22 +2026,22 @@ mod tests {
         let p = std::env::temp_dir().join("wiflow_keys_test.json");
         let _ = std::fs::remove_file(&p);
         save_key_to(&p, "groq_api_key", "gsk-test").unwrap();
-        save_key_to(&p, "openrouter_api_key", "sk-or-test").unwrap();
+        save_key_to(&p, "mistral_api_key", "mistral-test").unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["groq_api_key"], "gsk-test");
-        assert_eq!(v["openrouter_api_key"], "sk-or-test");
+        assert_eq!(v["mistral_api_key"], "mistral-test");
         // Overwrite one, sibling untouched; clear removes the field.
         save_key_to(&p, "groq_api_key", "gsk-new").unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["groq_api_key"], "gsk-new");
-        assert_eq!(v["openrouter_api_key"], "sk-or-test");
+        assert_eq!(v["mistral_api_key"], "mistral-test");
         save_key_to(&p, "groq_api_key", "").unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert!(v.get("groq_api_key").is_none());
-        assert_eq!(v["openrouter_api_key"], "sk-or-test");
+        assert_eq!(v["mistral_api_key"], "mistral-test");
         // Corrupt file never blocks a save (starts fresh, keeps valid keys).
         std::fs::write(&p, "{nope").unwrap();
         save_key_to(&p, "groq_api_key", "gsk-again").unwrap();
@@ -2133,23 +2144,51 @@ mod tests {
     }
 
     #[test]
-    fn code_route_tries_groq_then_local() {
+    fn code_route_tries_groq_then_mistral_then_local() {
         let yes = |_: Provider| true;
         let no = |_: Provider| false;
+        assert_eq!(code_route("groq", yes, no), vec![Groq, Mistral, Ollama]);
+        assert_eq!(code_route("", yes, no), vec![Groq, Mistral, Ollama]);
+        assert_eq!(code_route("ollama", yes, no), vec![Ollama]);
+        assert_eq!(code_route("groq", no, no), vec![Ollama]);
+        assert_eq!(code_route("groq", |p| p == Groq, no), vec![Groq, Ollama]);
         assert_eq!(
-            code_route("groq", yes, no),
-            vec![Provider::Groq, Provider::Ollama]
+            code_route("groq", yes, |p| p == Groq),
+            vec![Mistral, Ollama]
         );
         assert_eq!(
-            code_route("", yes, no),
-            vec![Provider::Groq, Provider::Ollama]
+            code_route("groq", yes, |p| p == Mistral),
+            vec![Groq, Ollama]
         );
-        assert_eq!(code_route("ollama", yes, no), vec![Provider::Ollama]);
-        assert_eq!(code_route("groq", no, no), vec![Provider::Ollama]);
+    }
+
+    #[test]
+    fn mistral_limits_read_like_groq() {
         assert_eq!(
-            code_route("groq", yes, |p: Provider| p == Provider::Groq),
-            vec![Provider::Ollama]
+            Mistral.quota_issue("HTTP 429 (retry after 30s)", Ollama),
+            "Mistral tokens/rate limit exhausted — falling back to Ollama"
         );
+    }
+
+    /// Network: needs a Mistral key. Checks both Mistral models answer.
+    /// `cargo test live_mistral_models_answer -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_mistral_models_answer() {
+        let budget = CleanupBudget::for_code();
+        let cleanup_model = crate::core::config::Config::default().cleanup_mistral_model;
+        for model in [cleanup_model.as_str(), CODE_MISTRAL_MODEL] {
+            let t = Instant::now();
+            let reply = try_provider_model(
+                Mistral,
+                model,
+                "Fix this line: return 'Total: ' + total\nError: TypeError: can only concatenate str (not \"int\") to str",
+                Some("You fix code. Reply with only the corrected line."),
+                &budget,
+            );
+            println!("{model} in {:?}: {reply:?}", t.elapsed());
+            assert!(reply.unwrap().contains("str(total)"));
+        }
     }
 
     #[test]

@@ -414,7 +414,7 @@ pub fn build_menu(
     // is the live Ollama inventory passed in by the caller.
     let ai_menu = Submenu::new("AI Keys && Models", true);
     let groq_set = crate::core::cleanup::groq_key().is_some();
-    let or_set = crate::core::cleanup::openrouter_key().is_some();
+    let or_set = crate::core::cleanup::mistral_key().is_some();
     let key_groq = MenuItem::with_id(
         ids.key_groq.clone(),
         format!(
