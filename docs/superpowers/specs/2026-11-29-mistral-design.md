@@ -1,7 +1,7 @@
 # Replace OpenRouter with Mistral — design
 
 Date: 2026-11-29
-Status: approved, not built
+Status: implemented
 Branch: `mistral`, from `code-fix` (PR #10)
 
 ## Goal
@@ -139,3 +139,10 @@ which provider answered. Then `cargo fmt --check`,
 - A "Get Mistral Key…" helper.
 - Deleting the old OpenRouter key from `keys.json`.
 - Choosing Mistral models in Settings.
+
+## As built
+
+- `load_config_from` maps a saved `"openrouter"` to `"auto"`; the old
+  `cleanup_openrouter_model` is dropped by serde.
+- The live check (`live_mistral_models_answer`) calls Mistral directly
+  with `mistral-small-latest` and `codestral-latest`.
